@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 import tomllib
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +121,7 @@ def cmd_task_show(args: argparse.Namespace) -> int:
 
 
 def cmd_task_resume(args: argparse.Namespace) -> int:
+    from .markdown import section_ranges
     from .tasks import OPEN_STATUSES, load_tasks, resolve_task, task_handoff_body
     root = _root(args)
     if args.task_id:
@@ -130,8 +132,19 @@ def cmd_task_resume(args: argparse.Namespace) -> int:
             return _emit(args, {"task": None, "candidates": [_task_data(task) for task in candidates]},
                          text="Select a Task by ID." if candidates else "No live Tasks.")
         task = candidates[0]
-    data = {"task": _task_data(task, full=args.full), "handoff": task_handoff_body(task)}
-    return _emit(args, data, text=f"{task.id} {task.title}\n\n{data['handoff'] or task.body}")
+    handoff = task_handoff_body(task)
+    data = {"task": _task_data(task, full=args.full), "handoff": handoff}
+    heading = f"{task.id} {task.title}"
+    if task.status == "blocked":
+        reason = task.blocked_reason
+        data["blocked_reason"] = reason
+        heading += f"\nBlocked: {reason}" if reason else "\nBlocked"
+    if args.json:
+        if not args.full and not handoff and not data.get("blocked_reason"):
+            headings = Counter(section.heading for section in section_ranges(task.body))
+            data["sections"] = [name.removeprefix("## ") for name, count in headings.items() if count == 1]
+        return _emit(args, data)
+    return _emit(args, data, text=f"{heading}\n\n{handoff or task.body}")
 
 
 def cmd_task_create(args: argparse.Namespace) -> int:
@@ -391,7 +404,7 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("task_id", help="Task ID or document path")
     show.add_argument("--summary", action="store_true", help="omit body and frontmatter")
     show.add_argument("--section", help="read one named Markdown section")
-    resume = command(task, "resume", "task.resume", cmd_task_resume, "Read authored Handoff or list available Tasks.")
+    resume = command(task, "resume", "task.resume", cmd_task_resume, "Read the Handoff and current blocker, or list available Tasks.")
     resume.add_argument("task_id", nargs="?", help="Task ID or document path")
     full(resume)
     for name, help in (

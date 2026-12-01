@@ -55,7 +55,8 @@ def test_resume_returns_a_unique_task_or_selection_choices(tmp_path: Path, capsy
     assert single["data"]["task"]["id"] == "first"
     assert single["data"]["handoff"] == "Review retry handling in src/payments.py."
 
-    add_task(tmp_path, "second.md", task_text("second", status="doing"))
+    body = "## Notes\nOld.\n## Current continuation\n\nRead the receipt.\n## Notes\nLater.\n"
+    add_task(tmp_path, "second.md", task_text("second", status="doing", body=body))
     code, choices = run_json(tmp_path, capsys, "task", "resume")
     assert code == 0
     assert choices["data"]["task"] is None
@@ -64,6 +65,36 @@ def test_resume_returns_a_unique_task_or_selection_choices(tmp_path: Path, capsy
     code, selected = run_json(tmp_path, capsys, "task", "resume", "second")
     assert code == 0
     assert selected["data"]["task"]["id"] == "second"
+    assert selected["data"]["handoff"] is None
+    assert selected["data"]["sections"] == ["Current continuation"]
+    code, section = run_json(tmp_path, capsys, "task", "show", "second", "--section", selected["data"]["sections"][0])
+    assert code == 0 and section["data"]["body"] == "Read the receipt."
+
+
+def test_resume_reports_the_current_block_without_replacing_the_authored_handoff(tmp_path: Path, capsys) -> None:
+    write_workspace(tmp_path)
+    handoff = "Verify the signed package."
+    body = f"## Execution Log\nPrevious entry.\n\n## Handoff\n\n{handoff}\n"
+    path = add_task(tmp_path, "one.md", task_text("one", body=body))
+    reason = "Signing is pending.\u2028서명 대기\n## Handoff\nRemove the literal <!-- marker, then check the signature."
+    for _ in range(2):
+        assert run_json(tmp_path, capsys, "task", "block", "one", "--reason", reason)[0] == 0
+    code, result = run_json(tmp_path, capsys, "task", "resume")
+    assert code == 0
+    assert result["data"]["task"]["status"] == "blocked"
+    assert result["data"]["blocked_reason"] == reason
+    assert result["data"]["handoff"] == handoff
+    assert main(["--workspace-root", str(tmp_path), "task", "resume", "one"]) == 0
+    assert f"Blocked: {reason}" in capsys.readouterr().out
+
+    assert run_json(tmp_path, capsys, "task", "start", "one")[0] == 0
+    assert run_json(tmp_path, capsys, "task", "block", "one")[0] == 0
+    _, again = run_json(tmp_path, capsys, "task", "resume", "one")
+    assert again["data"]["blocked_reason"] is None
+    assert again["data"]["handoff"] == handoff
+    assert "blocked_reason:" not in path.read_text()
+    assert path.read_text().count("Signing is pending.") == 1
+    assert path.read_text().count("## Execution Log") == 1
 
 
 def test_task_list_selects_status_across_document_locations(tmp_path: Path, capsys) -> None:

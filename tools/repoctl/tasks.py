@@ -20,6 +20,8 @@ from .markdown import (
 OPEN_STATUSES = {"todo", "doing", "blocked"}
 CLOSED_STATUSES = {"done", "canceled"}
 TASK_STATUSES = OPEN_STATUSES | CLOSED_STATUSES
+# Existing readers split Unicode line separators and scan documents for HTML comments.
+_SCALAR_ESCAPES = str.maketrans({"\x85": r"\u0085", "\u2028": r"\u2028", "\u2029": r"\u2029", "<": r"\u003c"})
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,11 @@ class Task:
     @property
     def status(self) -> str:
         return str(self.frontmatter.get("status") or "")
+
+    @property
+    def blocked_reason(self) -> str | None:
+        reason = self.frontmatter.get("blocked_reason")
+        return reason if self.status == "blocked" and isinstance(reason, str) and reason.strip() else None
 
     @property
     def parent(self) -> str:
@@ -158,7 +165,8 @@ def apply_task_edit(root: Path, edit: TaskEdit) -> None:
             raise RepoctlError("Task destination already exists", code="destination_exists", path=edit.path)
     elif path.read_bytes() != edit.original_text.encode("utf-8"):
         raise RepoctlError("Task changed after it was read; retry with the current document", code="task_changed", path=edit.path)
-    atomic_write(path, edit.text)
+    if edit.text != edit.original_text:
+        atomic_write(path, edit.text)
 
 
 def utc_stamp() -> str:
@@ -218,7 +226,12 @@ def _prepare_status_change(task: Task, status: str, *, note: str = "") -> TaskEd
         text = replace_frontmatter_line(text, "started_at", json.dumps(utc_stamp()))
     if status in CLOSED_STATUSES:
         text = replace_frontmatter_line(text, "completed_at", json.dumps(utc_stamp()))
-    if note.strip():
+    if "blocked_reason" in task.frontmatter and (status != "blocked" or task.status != "blocked"):
+        text = replace_frontmatter_line(text, "blocked_reason", None)
+    if note.strip() and (status != "blocked" or note != task.blocked_reason):
+        if status == "blocked":
+            scalar = json.dumps(note, ensure_ascii=False).translate(_SCALAR_ESCAPES)
+            text = replace_frontmatter_line(text, "blocked_reason", scalar)
         text = _append_lifecycle_note(text, note)
     return TaskEdit(task.id, task.rel_path, text, original)
 
@@ -240,9 +253,10 @@ def prepare_task_block(root: Path, task_id: str, *, reason: str = "") -> TaskEdi
 
 
 def _append_lifecycle_note(text: str, message: str) -> str:
-    lines = message.replace("\r\n", "\n").strip("\n").splitlines()
-    entry = f"- {utc_stamp()}: {lines[0]}" + "".join("\n  " + line for line in lines[1:])
-    return append_section_entry(text, "Execution Log", entry)
+    lines = message.replace("<!--", "&lt;!--").strip("\r\n").splitlines()
+    entry = f"- {utc_stamp()}: {lines[0]}" + "".join("\n    " + line for line in lines[1:])
+    _, body = parse_frontmatter(text)
+    return text[:len(text) - len(body)] + append_section_entry(body, "Execution Log", entry)
 
 
 def task_handoff_body(task: Task) -> str | None:

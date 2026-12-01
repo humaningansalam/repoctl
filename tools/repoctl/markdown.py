@@ -61,21 +61,27 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     return data, text[end:]
 
 
-def replace_frontmatter_line(text: str, key: str, value: str) -> str:
-    """Set one scalar field while preserving unrelated source text."""
+def replace_frontmatter_line(text: str, key: str, value: str | None) -> str:
+    """Set or remove one scalar field while preserving unrelated source text."""
     parse_frontmatter(text)
     bounds = _frontmatter_bounds(text)
     newline = "\r\n" if "\r\n" in text else "\n"
     if bounds is None:
+        if value is None:
+            return text
         return f"---{newline}{key}: {value}{newline}---{newline}{text}"
     start, end = bounds
     offset = start
     lines = text[start:end].splitlines(keepends=True)
     for line in lines[:-1]:
         if line.partition(":")[0].strip() == key:
+            if value is None:
+                return text[:offset] + text[offset + len(line):]
             ending = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
             return text[:offset] + f"{key}: {value}" + ending + text[offset + len(line):]
         offset += len(line)
+    if value is None:
+        return text
     closing_start = end - len(lines[-1])
     return text[:closing_start] + f"{key}: {value}{newline}" + text[closing_start:]
 
