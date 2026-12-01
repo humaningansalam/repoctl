@@ -28,13 +28,15 @@ Task identity includes `id`, `title`, `status`, `path`, `repo_id` and `parent`. 
 | `task show` | Task identity, parsed `frontmatter` and authored `body` |
 | `task show --summary` | Task identity |
 | `task show --section <HEADING>` | `task`, `section` and that section's `body` |
-| `task resume <ID>` | `task` and authored `handoff`; `--full` includes body and frontmatter |
+| `task resume <ID>` | `task` and authored `handoff`. A blocked Task also returns `blocked_reason`. `--full` includes body and frontmatter |
 | `task resume` | The single live Task, or `task: null` and a `candidates` list |
 | `task create`, `start`, `block`, `finish`, `cancel` | `task_id`, resulting `path` and `status` |
 
+For a selected Task with no Handoff text or current block reason, compact `task resume --json` includes `sections`, the unique level-two heading names in document order. Use `task show <ID> --section <HEADING>` to read one, or open the Task path for repeated headings.
+
 Task statuses are `todo`, `doing`, `blocked`, `done` and `canceled`. Finishing and canceling update the selected document in place. Task selection reads `docs/tasks/` and `docs/archive/tasks/`; location does not determine status. Parent and dependency fields describe relationships; each Task changes status independently.
 
-`task create --body-file` reads an authored UTF-8 Markdown body. Lifecycle commands update the Task metadata while retaining its path and body. Explicit finish summaries and block/cancel reasons are appended as authored notes.
+`task create --body-file` reads an authored UTF-8 Markdown body. Lifecycle commands retain the Task path and authored body. Explicit finish summaries and block/cancel reasons are appended as notes. A supplied block reason is also the current `blocked_reason` in Task frontmatter. Repeating the same block preserves the note. A new reason replaces the current one, and leaving `blocked` clears it. On resume, a blocked Task without an explicit current reason returns `null`, including older Tasks with only historical notes.
 
 ## Knowledge results
 
