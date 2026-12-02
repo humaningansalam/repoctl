@@ -13,7 +13,7 @@ Use each command's `--help` for selectors. Select the repository explicitly when
 
 ## Text search
 
-Each result identifies the actual file, source kind, line range, snippet, and SHA-256 of its bytes. Matching uses Unicode words and identifier boundaries. Exact path and filename matches sort first; other matches use BM25 with the reported parameters. The result includes matched terms and score. File kinds receive the same scoring.
+Each result identifies the actual file, source kind, line range, snippet, and SHA-256 of its bytes. Matching uses Unicode words and identifier boundaries. Exact paths, filenames and filename stems rank in that order, followed by term matches. BM25 orders matches within each group. The result includes matched terms and score. File kinds receive the same scoring. For an identifier query the snippet prefers its complete, case-sensitive spelling.
 
 Search reports total matches, returned count, truncation, files searched, and skipped files. Non-UTF-8 and binary files are outside the text corpus. Unreadable sources or files that change during a read produce partial coverage.
 
