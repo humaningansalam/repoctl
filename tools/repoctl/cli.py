@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 import tomllib
 from collections import Counter
 from pathlib import Path
@@ -22,7 +23,7 @@ def _problem(value: Any) -> dict[str, Any]:
     return value.to_dict() if hasattr(value, "to_dict") else dict(value)
 
 
-def _emit(args: argparse.Namespace, data: Any, problems=(), warnings=(), *, text: str = "") -> int:
+def _emit(args: argparse.Namespace, data: Any, problems=(), warnings=(), *, text: str = "", exit_code: int | None = None) -> int:
     items = [_problem(p) for p in problems]
     errors = [p for p in items if p.get("severity", "error") == "error"]
     warnings = [*[_problem(p) for p in warnings], *[p for p in items if p.get("severity") == "warning"]]
@@ -36,7 +37,15 @@ def _emit(args: argparse.Namespace, data: Any, problems=(), warnings=(), *, text
             print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
         for p in [*errors, *warnings]:
             print(f"{p.get('code', 'error')}: {p['message']}", file=sys.stderr)
-    return 1 if errors else 0
+    code = int(bool(errors)) if exit_code is None else exit_code
+    if hasattr(args, "_started") and args.command != "debug.summary":
+        from .debug import record_command
+        try:
+            duration_ms = round((time.monotonic() - args._started) * 1000)
+            record_command(_root(args), payload, exit_code=code, duration_ms=duration_ms, argv=args._argv)
+        except Exception:
+            pass  # Diagnostics must preserve the command's result if the journal is unavailable.
+    return code
 
 
 def _root(args: argparse.Namespace) -> Path:
@@ -58,6 +67,11 @@ def _version_data() -> dict[str, str]:
 def cmd_version(args: argparse.Namespace) -> int:
     data = _version_data()
     return _emit(args, data, text=data["version"])
+
+
+def cmd_debug_summary(args: argparse.Namespace) -> int:
+    from .debug import debug_summary
+    return _emit(args, debug_summary(_root(args)))
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -371,6 +385,8 @@ def build_parser() -> argparse.ArgumentParser:
         pair.add_argument(f"--{name}-file", default="", help=f"UTF-8 file containing {name.replace('-', ' ')}")
 
     command(groups, "version", "version", cmd_version, "Show runtime version.")
+    debug = group("debug", "Inspect workspace command diagnostics.")
+    command(debug, "summary", "debug.summary", cmd_debug_summary, "Summarize the local command journal.")
     command(groups, "check", "check", cmd_check, "Check all Task documents and repository registration.")
 
     repo = group("repo", "Select and register repositories.")
@@ -482,8 +498,11 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = argparse.Namespace(command="", json="--json" in raw)
+    started = time.monotonic()
     try:
         args = parser.parse_args(raw)
+        args._started = started
+        args._argv = raw
         if args.version:
             args.command = "version"
             return cmd_version(args)
@@ -497,5 +516,4 @@ def main(argv: list[str] | None = None) -> int:
         problem = {"severity": "error", "code": code, "message": str(error)}
         if getattr(error, "path", None):
             problem["path"] = error.path
-        _emit(args, {}, [problem])
-        return 2
+        return _emit(args, {}, [problem], exit_code=2)

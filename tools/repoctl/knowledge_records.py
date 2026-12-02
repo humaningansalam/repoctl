@@ -15,8 +15,7 @@ from .repositories import (
 )
 
 
-def _record_dir(root: Path) -> Path:
-    return root / "docs/knowledge/records"
+RECORDS_DIR = Path("docs/knowledge/records")
 
 
 def _workspace_path(root: Path, value: str) -> Path:
@@ -33,7 +32,7 @@ def _read_records(
 ) -> tuple[list[dict[str, Any]], list[Problem]]:
     records: list[dict[str, Any]] = []
     problems: list[Problem] = []
-    for path in sorted(_record_dir(root).glob("*.json")):
+    for path in sorted((root / RECORDS_DIR).glob("*.json")):
         if record_ids is not None and path.stem not in record_ids:
             continue
         relative = path.relative_to(root).as_posix()
@@ -181,7 +180,7 @@ def add_knowledge_record(
         record["applies_to"] = {"paths": sorted(applicability)}
     if replacement_ids:
         record["replaces"] = replacement_ids
-    path = _record_dir(root) / f"{record_id}.json"
+    path = root / RECORDS_DIR / f"{record_id}.json"
     atomic_write(path, json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
     return {"record": record, "record_path": path.relative_to(root).as_posix()}, [], []
 
@@ -271,9 +270,7 @@ def show_knowledge_record(
                     status="superseded" if record_id in superseded else "active",
                     observe_sources=True,
                 ),
-                "path": (_record_dir(root) / f"{record_id}.json")
-                .relative_to(root)
-                .as_posix(),
+                "path": (RECORDS_DIR / f"{record_id}.json").as_posix(),
             }, problems
     return {}, [
         *problems,
