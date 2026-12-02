@@ -806,6 +806,10 @@ def _snapshot_from_dict(data: dict[str, Any]) -> GraphSnapshot | None:
     return snapshot if snapshot.snapshot_digest == str(data.get("snapshot_digest") or "") else None
 
 
+def _graph_build_command(target: RepoTarget) -> str:
+    return f"repoctl graph build --repo-id {target.id}"
+
+
 def _validate_materialization_state(
     root: Path,
     *,
@@ -818,7 +822,7 @@ def _validate_materialization_state(
         return Problem(
             "error",
             "graph_materialization_schema_mismatch",
-            "materialized Graph schema is incompatible; run repoctl graph build --rebuild",
+            f"materialized Graph schema is incompatible; run {_graph_build_command(target)} --rebuild",
             _state_path_label(root, state_dir),
         ), "incompatible"
     expected_input_digest = digest_data(
@@ -832,14 +836,14 @@ def _validate_materialization_state(
         return Problem(
             "error",
             "graph_materialization_invalid",
-            "materialized Graph manifest input digest is invalid; run repoctl graph build --rebuild",
+            f"materialized Graph manifest input digest is invalid; run {_graph_build_command(target)} --rebuild",
             _state_path_label(root, state_dir / "manifest.json"),
         ), "invalid"
     if str(manifest.get("snapshot_digest") or "") != snapshot.snapshot_digest:
         return Problem(
             "error",
             "graph_materialization_incomplete",
-            "materialized Graph manifest and snapshot do not match; run repoctl graph build --rebuild",
+            f"materialized Graph manifest and snapshot do not match; run {_graph_build_command(target)} --rebuild",
             _state_path_label(root, state_dir),
         ), "incomplete"
     expected_repository = target.to_dict()
@@ -848,7 +852,7 @@ def _validate_materialization_state(
         return Problem(
             "error",
             "graph_materialization_repository_mismatch",
-            "materialized Graph belongs to a different repository identity; run repoctl graph build --rebuild",
+            f"materialized Graph belongs to a different repository identity; run {_graph_build_command(target)} --rebuild",
             _state_path_label(root, state_dir),
         ), "repository_mismatch"
     return None, "materialized"
@@ -874,19 +878,19 @@ def _read_graph_artifacts(
                 Problem(
                     "error",
                     "graph_materialization_incomplete",
-                    "materialized Graph state is incomplete; run repoctl graph build --rebuild",
+                    f"materialized Graph state is incomplete; run {_graph_build_command(target)} --rebuild",
                     _state_path_label(root, state_dir),
                 )
             ], "incomplete"
         return None, [
-            Problem("error", "graph_snapshot_missing", "materialized Graph is missing; run repoctl graph build", target.display_path)
+            Problem("error", "graph_snapshot_missing", f"materialized Graph is missing; run {_graph_build_command(target)}", target.display_path)
         ], "missing"
     if manifest_status == "missing" or snapshot_status == "missing":
         return None, [
             Problem(
                 "error",
                 "graph_materialization_incomplete",
-                "materialized Graph state is incomplete; run repoctl graph build --rebuild",
+                f"materialized Graph state is incomplete; run {_graph_build_command(target)} --rebuild",
                 _state_path_label(root, state_dir),
             )
         ], "incomplete"
@@ -897,7 +901,7 @@ def _read_graph_artifacts(
             Problem(
                 "error",
                 "graph_materialization_invalid",
-                "materialized Graph snapshot is invalid; run repoctl graph build --rebuild",
+                f"materialized Graph snapshot is invalid; run {_graph_build_command(target)} --rebuild",
                 _state_path_label(root, state_dir / "snapshot.json"),
             )
         ], "invalid"
@@ -914,6 +918,7 @@ def _read_graph_artifacts(
     component_problems: list[Problem] = []
     provider_results, provider_problems = _read_provider_results(
         root,
+        target=target,
         state_dir=state_dir,
         manifest=manifest_data,
     )
@@ -1010,7 +1015,7 @@ def graph_materialization_freshness(
                 Problem(
                     "error",
                     "graph_materialization_incomplete",
-                    "materialized Graph state is incomplete; run repoctl graph build --rebuild",
+                    f"materialized Graph state is incomplete; run {_graph_build_command(target)} --rebuild",
                     _state_path_label(root, state_dir),
                 )
             ]
@@ -1025,6 +1030,7 @@ def graph_materialization_freshness(
             return {"status": status, "changed_paths": []}, [validation_problem]
         provider_results, provider_problems = _read_provider_results(
             root,
+            target=target,
             state_dir=state_dir,
             manifest=manifest,
         )
@@ -1483,6 +1489,7 @@ def _merge_provider_result(
 def _read_provider_results(
     root: Path,
     *,
+    target: RepoTarget,
     state_dir: Path,
     manifest: dict[str, Any],
 ) -> tuple[dict[str, SemanticProviderResult], list[Problem]]:
@@ -1492,7 +1499,7 @@ def _read_provider_results(
             Problem(
                 "error",
                 "graph_materialization_incomplete",
-                "materialized Graph provider cache set is incomplete; run repoctl graph build --rebuild",
+                f"materialized Graph provider cache set is incomplete; run {_graph_build_command(target)} --rebuild",
                 _state_path_label(root, state_dir / "providers"),
             )
         ]
@@ -1507,7 +1514,7 @@ def _read_provider_results(
                 Problem(
                     "error",
                     "graph_materialization_incomplete",
-                    "materialized Graph provider cache is missing; run repoctl graph build --rebuild",
+                    f"materialized Graph provider cache is missing; run {_graph_build_command(target)} --rebuild",
                     _state_path_label(root, path),
                 )
             ]
@@ -1516,7 +1523,7 @@ def _read_provider_results(
                 Problem(
                     "error",
                     "graph_materialization_invalid",
-                    "materialized Graph provider cache is invalid; run repoctl graph build --rebuild",
+                    f"materialized Graph provider cache is invalid; run {_graph_build_command(target)} --rebuild",
                     _state_path_label(root, path),
                 )
             ]
@@ -1526,7 +1533,7 @@ def _read_provider_results(
                 Problem(
                     "error",
                     "graph_materialization_invalid",
-                    "materialized Graph provider cache is invalid; run repoctl graph build --rebuild",
+                    f"materialized Graph provider cache is invalid; run {_graph_build_command(target)} --rebuild",
                     _state_path_label(root, path),
                 )
             ]

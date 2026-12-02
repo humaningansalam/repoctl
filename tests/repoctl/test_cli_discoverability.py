@@ -97,6 +97,20 @@ def test_resume_reports_the_current_block_without_replacing_the_authored_handoff
     assert path.read_text().count("## Execution Log") == 1
 
 
+def test_resume_keeps_handoff_and_exposes_separately_recorded_verification(tmp_path: Path, capsys) -> None:
+    write_workspace(tmp_path)
+    body = "## Handoff\nRelease is on hold.\n## Execution Log\nParser updated.\n## Verification\nParser tests passed.  \n\n"
+    path = add_task(tmp_path, "release.md", task_text("release", status="blocked", body=body))
+    code, selected = run_json(tmp_path, capsys, "task", "resume", "release")
+    assert code == 0
+    assert selected["data"]["handoff"] == "Release is on hold."
+    assert selected["data"]["sections"] == ["Execution Log", "Verification"]
+    code, verification = run_json(tmp_path, capsys, "task", "show", "release", "--section", "Verification")
+    assert code == 0 and verification["data"]["body"] == "Parser tests passed."
+    assert main(["--workspace-root", str(tmp_path), "task", "resume", "release", "--full"]) == 0
+    assert capsys.readouterr().out == path.read_text()
+
+
 def test_task_list_selects_status_across_document_locations(tmp_path: Path, capsys) -> None:
     write_workspace(tmp_path)
     add_task(tmp_path, "current.md", task_text("current", status="doing"))

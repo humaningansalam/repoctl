@@ -23,7 +23,7 @@ def _problem(value: Any) -> dict[str, Any]:
     return value.to_dict() if hasattr(value, "to_dict") else dict(value)
 
 
-def _emit(args: argparse.Namespace, data: Any, problems=(), warnings=(), *, text: str = "", exit_code: int | None = None) -> int:
+def _emit(args: argparse.Namespace, data: Any, problems=(), warnings=(), *, text: str = "", verbatim: bool = False, exit_code: int | None = None) -> int:
     items = [_problem(p) for p in problems]
     errors = [p for p in items if p.get("severity", "error") == "error"]
     warnings = [*[_problem(p) for p in warnings], *[p for p in items if p.get("severity") == "warning"]]
@@ -31,7 +31,9 @@ def _emit(args: argparse.Namespace, data: Any, problems=(), warnings=(), *, text
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
     else:
-        if text:
+        if verbatim:
+            sys.stdout.write(text)
+        elif text:
             print(text.rstrip())
         elif data:
             print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
@@ -154,10 +156,13 @@ def cmd_task_resume(args: argparse.Namespace) -> int:
         data["blocked_reason"] = reason
         heading += f"\nBlocked: {reason}" if reason else "\nBlocked"
     if args.json:
-        if not args.full and not handoff and not data.get("blocked_reason"):
+        if not args.full:
             headings = Counter(section.heading for section in section_ranges(task.body))
-            data["sections"] = [name.removeprefix("## ") for name, count in headings.items() if count == 1]
+            data["sections"] = [name.removeprefix("## ") for name, count in headings.items()
+                                if count == 1 and not (name == "## Handoff" and handoff)]
         return _emit(args, data)
+    if args.full:
+        return _emit(args, data, text=task.source_text, verbatim=True)
     return _emit(args, data, text=f"{heading}\n\n{handoff or task.body}")
 
 
@@ -420,7 +425,7 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("task_id", help="Task ID or document path")
     show.add_argument("--summary", action="store_true", help="omit body and frontmatter")
     show.add_argument("--section", help="read one named Markdown section")
-    resume = command(task, "resume", "task.resume", cmd_task_resume, "Read the Handoff and current blocker, or list available Tasks.")
+    resume = command(task, "resume", "task.resume", cmd_task_resume, "Read the Handoff and current blocker, or list available Tasks. Use --full for the entire selected document.")
     resume.add_argument("task_id", nargs="?", help="Task ID or document path")
     full(resume)
     for name, help in (
@@ -466,7 +471,7 @@ def build_parser() -> argparse.ArgumentParser:
     selector = workflow.add_mutually_exclusive_group(required=True)
     selector.add_argument("--route", help="HTTP route literal")
     selector.add_argument("--symbol", help="symbol name")
-    workflow.add_argument("--in-file", default="", help="repository-relative entrypoint file")
+    workflow.add_argument("--in-file", default="", help="entrypoint file relative to the repository or its workspace")
     search = command(graph, "search", "graph.search", cmd_graph_search, "Search project source and documents outside workspace Task and Knowledge records.")
     scope(search)
     search.add_argument("query", help="search text")
