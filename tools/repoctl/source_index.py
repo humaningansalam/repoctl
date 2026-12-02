@@ -43,7 +43,7 @@ class SourceText:
 
 def tokenize(text: str) -> list[str]:
     """Unicode words, with snake_case and CamelCase identifier boundaries."""
-    text = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", text)
+    text = re.sub(r"([A-Z])([A-Z][a-z])", r"\1 \2", text)
     text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
     return re.findall(r"[^\W_]+", text.casefold())
 
