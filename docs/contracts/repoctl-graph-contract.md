@@ -17,7 +17,7 @@ Each result identifies the actual file, source kind, line range, snippet, and SH
 
 Search reports total matches, returned count, truncation, files searched, and skipped files. Non-UTF-8 and binary files are outside the text corpus. Unreadable sources or files that change during a read produce partial coverage.
 
-The corpus consists of included repository files and workspace documentation. Task directories, archived Tasks, the Task board, Knowledge records, and derived runtime state are separate stores. Their contents do not enter generic source ranking. Explicit Knowledge is available through `knowledge query/show`; work records through `task list/show/resume`.
+The corpus consists of included repository files and workspace documentation. Search includes versioned text under the repository's `bin/` and skips untracked output there. Workspace Task directories, including recovery copies under `docs/archive/task-evidence/`, the Task board, Knowledge records, and derived runtime state stay outside source ranking. Use `knowledge query/show` for authored Knowledge and `task list/show/resume` for Task documents.
 
 Search is read-only. It can scan current files without a saved index. When an index exists, unchanged files use cached text and changed or new files are read directly; deleted files are excluded. Both paths use the same corpus statistics and scoring. A missing or unreadable text index does not prevent live search or reading stored Graph relations.
 
