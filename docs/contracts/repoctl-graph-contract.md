@@ -7,7 +7,7 @@ The source Graph records files, declarations, symbols, and relationships found b
 - `graph build` analyzes the selected repository and updates its derived Graph and text index. `--rebuild` regenerates them from current inputs.
 - `graph search QUERY` searches current source and authored documents. Use `--repo-id ID` to select a repository or `--workspace` for workspace documents. `--limit` controls returned files (default 20; -1 returns all matches). `--format text|markdown` selects a readable rendering; `--json` returns structured results.
 - `graph query` reads the stored Graph using a file, import, symbol, caller, callee, or impact selector. It returns the matching nodes, edges, paths, and diagnostics. Impact traversal uses the requested depth.
-- `graph workflow` locates a route or symbol implementation and its observed relationships and tests.
+- `graph workflow` locates a route or symbol implementation and its observed relationships and tests. When a route matches several handlers, select a returned handler with `--symbol NAME --in-file PATH`. Verb-specific decorators identify the HTTP method for matching test requests.
 
 Use each command's `--help` for selectors. Select the repository explicitly when the workspace contains several.
 

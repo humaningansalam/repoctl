@@ -58,6 +58,7 @@ def test_route_navigation_uses_provider_calls_and_exact_http_requests(tmp_path) 
         "consumer.py": "from service import run\ndef consume():\n    return run()\n",
         "tests/test_service.py": "from service import run\ndef test_run():\n    assert run() == 42\n",
         "tests/test_http.py": "def test_endpoint(client):\n    assert client.post('/run').status_code == 200\n",
+        "tests/test_wrong_method.py": "def test_get(client):\n    assert client.get('/run').status_code == 405\n",
         "tests/test_other.py": "def test_other(client):\n    assert client.post('/other').status_code == 200\n",
     })
     result = _query(repo, snapshot, route="/run")
@@ -70,14 +71,17 @@ def test_route_navigation_uses_provider_calls_and_exact_http_requests(tmp_path) 
     assert tests["tests/test_service.py"]["relation"] == "resolved"
     assert tests["tests/test_http.py"]["reference_kind"] == "python_literal_http_test"
     assert "tests/test_other.py" not in tests
+    assert "tests/test_wrong_method.py" not in tests
     assert result["status"] == "found"
 
 
-def test_dynamic_attribute_targets_remain_candidates_despite_factory_assignments(tmp_path) -> None:
+@pytest.mark.parametrize("receiver", ["current_app.engine", "get_engine()"])
+def test_dynamic_attribute_targets_remain_candidates_despite_factory_assignments(tmp_path, receiver) -> None:
     repo, snapshot = _build(tmp_path, {
         "api.py": (
-            "from flask import current_app\n@router.post('/run')\ndef handler():\n"
-            "    value = current_app.engine.run()\n"
+            "from flask import current_app\nfrom app_runtime import get_engine\n"
+            "@router.post('/run')\ndef handler():\n"
+            f"    value = {receiver}.run()\n"
             "    metrics.record('complete')\n"
             "    return jsonify({'value': value.to_dict()})\n"
         ),
@@ -115,6 +119,21 @@ def test_ambiguous_routes_require_an_exact_file(tmp_path) -> None:
     selected = _query(tmp_path, snapshot, route="/health", in_file="second.py")
     assert [item["path"] for item in selected["stages"]["entrypoints"]] == ["second.py"]
 
+
+def test_shared_route_in_one_file_identifies_selectable_handlers(tmp_path) -> None:
+    repo, snapshot = _build(tmp_path, {"routes.py": (
+        "@app.get('/jobs')\ndef list_jobs():\n    return []\n"
+        "@app.post('/jobs')\ndef start_job():\n    return 1\n"
+    )})
+    result = _query(repo, snapshot, route="/jobs", in_file="routes.py")
+    assert result["status"] == "ambiguous"
+    assert {e["http_method"]: e["symbol"] for e in result["entrypoints"]} == {
+        "GET": "list_jobs", "POST": "start_job",
+    }
+    for handler in result["entrypoints"]:
+        selected = _query(repo, snapshot, symbol=handler["symbol"], in_file=handler["path"])
+        assert selected["status"] == "found"
+        assert selected["stages"]["implementation"][0]["symbol"] == handler["symbol"]
 
 
 

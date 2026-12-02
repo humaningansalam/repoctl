@@ -11,7 +11,8 @@ from .git import normalize_repo_path
 from .path_roles import is_test_path
 from .repositories import RepoTarget
 
-_ROUTE_METHODS = frozenset({"route", "api_route", "get", "post", "put", "patch", "delete"})
+_HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "trace"})
+_ROUTE_METHODS = _HTTP_METHODS | {"route", "api_route"}
 _FALLBACK_SUFFIXES = frozenset({".rs", ".go", ".java", ".kt", ".kts", ".swift"})
 
 
@@ -66,10 +67,10 @@ def _node_path_index(snapshot: GraphSnapshot) -> tuple[dict[str, dict[str, str]]
     return symbols, nodes
 
 
-def _route_functions(tree: ast.AST | None, route: str) -> list[tuple[str, int, ast.AST]]:
+def _route_functions(tree: ast.AST | None, route: str) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]]:
     if tree is None:
         return []
-    matches: list[tuple[str, int, ast.AST]] = []
+    matches = []
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
@@ -80,7 +81,7 @@ def _route_functions(tree: ast.AST | None, route: str) -> list[tuple[str, int, a
                 continue
             first = decorator.args[0]
             if isinstance(first, ast.Constant) and isinstance(first.value, str) and first.value == route:
-                matches.append((node.name, node.lineno, node))
+                matches.append((node, decorator.func.attr))
     return matches
 
 
@@ -93,9 +94,13 @@ def discover_route_entrypoints(
     for path in seed_files:
         if not path.endswith(".py") or is_test_path(path):
             continue
-        for name, line, function in _route_functions(python_tree(path), route):
-            entries.append(_entry(path, relation="source", evidence="HTTP decorator literal", symbol=name, line=line))
-            functions.append((path, name, function))
+        for function, method in _route_functions(python_tree(path), route):
+            entry = _entry(path, relation="source", evidence="HTTP decorator literal",
+                           symbol=function.name, line=function.lineno)
+            if method in _HTTP_METHODS:
+                entry["http_method"] = method.upper()
+            entries.append(entry)
+            functions.append((path, function.name, function))
     return entries, functions
 
 
@@ -124,11 +129,10 @@ def collect_route_value_flow(function: ast.AST) -> set[tuple[str, str]]:
                     children = [(bindings[node.id], seen | {node.id})]
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 receiver = node.func.value
-                if isinstance(receiver, ast.Name) and receiver.id in bindings:
-                    bound = bindings[receiver.id]
-                    if not (isinstance(bound, ast.Call) and isinstance(bound.func, ast.Name)):
-                        children = [(receiver, seen)]
-                elif isinstance(receiver, ast.Call):
+                bound = bindings.get(receiver.id) if isinstance(receiver, ast.Name) else receiver
+                # A named factory supplies the receiver of the method call, inline or through a local.
+                if (isinstance(receiver, (ast.Name, ast.Call)) and bound is not None
+                        and not (isinstance(bound, ast.Call) and isinstance(bound.func, ast.Name))):
                     children = [(receiver, seen)]
                 fallback = {(node.func.attr, ast.unparse(receiver))}
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
@@ -176,7 +180,7 @@ def collect_route_value_flow(function: ast.AST) -> set[tuple[str, str]]:
 
 def _python_test_operation_evidence(
     tree: ast.AST | None, *, method: str, route: str,
-    implementation_path: str = "", implementation_class: str = "",
+    implementation_path: str = "", implementation_class: str = "", http_method: str = "",
 ) -> tuple[str, int] | None:
     """Verify a test's literal HTTP request or imported concrete manager call.
 
@@ -201,7 +205,7 @@ def _python_test_operation_evidence(
         for node in nodes:
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
                 continue
-            if (node.func.attr in {"get", "post", "put", "patch", "delete"}
+            if (route and node.func.attr in _HTTP_METHODS and (not http_method or node.func.attr == http_method)
                     and isinstance(node.func.value, ast.Name)
                     and node.func.value.id in parameters
                     and node.args and isinstance(node.args[0], ast.Constant)
@@ -506,7 +510,7 @@ def query_graph_workflow(
             return {
                 "query": {"route": route, "in_file": in_file},
                 "status": "ambiguous", "entrypoints": entrypoints,
-                "warnings": ["Multiple entrypoints match; pass --in-file to disambiguate"],
+                "warnings": ["Multiple route handlers match. Select a listed handler with --symbol NAME --in-file PATH."],
                 "completeness": {
                     "source_scan_complete": not skipped_sources,
                     "source_file_count": len(files), "files_scanned": files_read,
@@ -642,9 +646,11 @@ def query_graph_workflow(
     # edge touching a stale source is never presented as a current relation.
     selected_files = {entry["path"] for entry in [*entrypoints, *implementations]}
 
+    http_method = entrypoints[0].get("http_method", "").lower() if route and entrypoints else ""
+
     def test_reference(path: str) -> tuple[str, int] | None:
         current = python_tree(path)
-        direct = _python_test_operation_evidence(current, method="", route=route)
+        direct = _python_test_operation_evidence(current, method="", route=route, http_method=http_method)
         if direct:
             return direct
         for entry in implementations:
@@ -652,7 +658,7 @@ def query_graph_workflow(
             if "." not in qualified:
                 continue
             match = _python_test_operation_evidence(
-                current, method=qualified.rsplit(".", 1)[-1], route=route,
+                current, method=qualified.rsplit(".", 1)[-1], route="",
                 implementation_path=entry["path"],
                 implementation_class=qualified.split(".", 1)[0],
             )
