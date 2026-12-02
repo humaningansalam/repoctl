@@ -67,11 +67,15 @@ def file_inventory(
                 ],
                 data,
             )
-        changes = {path: (kind, old_path) for kind, path, old_path in entries}
+        changes = {
+            path: (kind, old_path) for kind, path, old_path in entries
+            if kind != "untracked" or not path.startswith("bin/")
+        }
         paths = sorted(changes)
     else:
         result = subprocess.run(
-            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+            # Git excludes apply to untracked output while retaining versioned launchers.
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--exclude=/bin/", "-z"],
             cwd=selected.root_path,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

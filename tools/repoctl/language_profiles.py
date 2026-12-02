@@ -41,10 +41,10 @@ LANGUAGE_PROFILES: tuple[LanguageProfile, ...] = (
     LanguageProfile(
         id="csharp",
         suffixes=(".cs",),
-        exclude_patterns=("Library/**", "Temp/**", "Obj/**", "obj/**", "bin/**", "Build/**", "Builds/**", "Logs/**", "UserSettings/**", "MemoryCaptures/**"),
+        exclude_patterns=("Library/**", "Temp/**", "Obj/**", "obj/**", "Build/**", "Builds/**", "Logs/**", "UserSettings/**", "MemoryCaptures/**"),
         semantic_source=True,
     ),
-    LanguageProfile(id="go", suffixes=(".go",), exclude_patterns=("vendor/**", "bin/**", "coverage/**"), semantic_source=True, ),
+    LanguageProfile(id="go", suffixes=(".go",), exclude_patterns=("vendor/**", "coverage/**"), semantic_source=True, ),
     LanguageProfile(id="rust", suffixes=(".rs",), exclude_patterns=("target/**", "coverage/**"), semantic_source=True, ),
     LanguageProfile(id="java", suffixes=(".java", ".kt", ".kts"), exclude_patterns=(".gradle/**", "build/**", "target/**", "out/**"), semantic_source=True, ),
     LanguageProfile(id="swift", suffixes=(".swift",), exclude_patterns=(".build/**", "DerivedData/**"), semantic_source=True, ),

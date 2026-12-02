@@ -28,20 +28,51 @@ def test_search_reads_actual_sources_and_keeps_records_separate(tmp_path: Path) 
     _write(tmp_path, "repos/data/settings.json", '{"needle": true}\n')
     _write(tmp_path, "docs/design.md", "# Needle\nAn authored design.\n")
     _write(tmp_path, "repos/docs/tasks/scheduler.md", "# Needle scheduling\nProduct design documentation.\n")
-    for path in ("docs/tasks/TASK-1.md", "docs/archive/tasks/TASK-2.md", "docs/knowledge/records/K-1.json", "docs/BOARD.md"):
+    _write(tmp_path, "docs/archive/design.md", "An archived design about needle scheduling.\n")
+    for path in (
+        "docs/tasks/TASK-1.md", "docs/archive/tasks/TASK-2.md",
+        "docs/archive/task-evidence/irrecoverable/T-2/task.md",
+        "docs/knowledge/records/K-1.json", "docs/BOARD.md",
+    ):
         _write(tmp_path, path, "needle " * 100)
     data, problems = search_sources(tmp_path, target=target, query="needle", limit=-1)
     assert problems == []
     assert {item["path"] for item in data["results"]} == {
-        "repos/src/tasks.py", "repos/data/settings.json", "docs/design.md", "repos/docs/tasks/scheduler.md",
+        "repos/src/tasks.py", "repos/data/settings.json", "docs/design.md", "docs/archive/design.md",
+        "repos/docs/tasks/scheduler.md",
     }
     assert data["coverage"]["status"] == "complete"
     assert not (tmp_path / ".repoctl-state").exists()
     limited, problems = search_sources(tmp_path, target=target, query="needle", limit=1)
     assert problems == []
-    assert limited["match_count"] == 4
+    assert limited["match_count"] == 5
     assert limited["returned_count"] == 1
     assert limited["truncated"] is True
+
+
+def test_search_finds_tracked_bin_scripts_without_indexing_build_output(tmp_path: Path) -> None:
+    target = _repository(tmp_path)
+    _write(tmp_path, "repos/bin/launch.mjs", "import './runtime.mjs';\n")
+    _write(tmp_path, "repos/bin/runtime.mjs", "export const runtime = true;\n")
+    _write(tmp_path, "repos/bin/run", "#!/bin/sh\nexec node bin/launch.mjs\n")
+    (target.root_path / "bin/tool").write_bytes(b"\x7fELF\x00launch")
+    subprocess.run(["git", "add", "bin"], cwd=target.root_path, check=True)
+    _write(tmp_path, "repos/bin/Release/app.deps.json", '{"launch": true}\n')
+
+    live, problems = search_sources(tmp_path, target=target, query="bin/launch.mjs", limit=-1)
+    assert problems == []
+    assert live["results"][0]["path"] == "repos/bin/launch.mjs"
+    assert live["results"][0]["match_kind"] == "exact_path"
+    assert {item["path"] for item in live["results"]} == {
+        "repos/bin/launch.mjs", "repos/bin/runtime.mjs", "repos/bin/run",
+    }
+    metadata, problems = materialize_source_index(tmp_path, target=target)
+    assert problems == []
+    assert metadata["files_indexed"] == 3
+    indexed, problems = search_sources(tmp_path, target=target, query="bin/launch.mjs", limit=-1)
+    assert problems == []
+    assert indexed["index"]["cached_files"] == 3
+    assert indexed["results"] == live["results"]
 
 
 def test_indexed_search_and_live_scan_have_identical_results(tmp_path: Path) -> None:

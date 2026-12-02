@@ -53,7 +53,7 @@ def _is_record_path(path: str) -> bool:
     return (
         ".repoctl-state" in parts
         or path == "docs/BOARD.md"
-        or path.startswith(("docs/tasks/", "docs/archive/tasks/", "docs/knowledge/"))
+        or path.startswith(("docs/tasks/", "docs/archive/tasks/", "docs/archive/task-evidence/", "docs/knowledge/"))
     )
 
 
