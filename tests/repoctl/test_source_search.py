@@ -146,6 +146,23 @@ def test_search_preserves_byte_identity_unicode_and_exact_path(tmp_path: Path) -
     assert {item["path"] for item in unicode_result["results"]} == {"repos/인증.py", "repos/notes.txt"}
 
 
+def test_module_name_and_identifier_navigate_to_current_source(tmp_path: Path) -> None:
+    target = _repository(tmp_path)
+    _write(tmp_path, "repos/audio_clock.rs", "pub struct AudioClockDriftEstimator;\n")
+    _write(tmp_path, "repos/notes.txt", "audio_clock\n" * 40)
+    _write(tmp_path, "repos/controller.cs", "Button _rematchButton;\n" * 8 + "void Rematch() {}\n")
+    for indexed in (False, True):
+        if indexed:
+            materialize_source_index(tmp_path, target=target)
+        module, problems = search_sources(tmp_path, target=target, query="audio_clock", limit=1)
+        assert not problems
+        assert module["results"][0]["path"] == "repos/audio_clock.rs"
+        assert module["results"][0]["match_kind"] == "exact_stem"
+        method, problems = search_sources(tmp_path, target=target, query="Rematch", limit=1)
+        assert not problems
+        assert "void Rematch()" in method["results"][0]["snippet"]
+
+
 def test_unreadable_source_reports_partial_coverage(tmp_path: Path, monkeypatch) -> None:
     target = _repository(tmp_path)
     _write(tmp_path, "repos/readable.py", "needle = True\n")

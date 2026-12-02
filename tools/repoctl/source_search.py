@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 import sqlite3
 from collections import Counter
 from pathlib import Path
@@ -21,6 +22,8 @@ def _path_match(path: str, query: str, target: RepoTarget) -> str:
         return "exact_path"
     if query == Path(path).name:
         return "exact_filename"
+    if query == Path(path).stem:
+        return "exact_stem"
     return "terms"
 
 
@@ -28,11 +31,14 @@ def _snippet(text: str, terms: set[str], query: str) -> tuple[int, int, str]:
     lines = text.splitlines()
     if not lines:
         return 1, 1, ""
-    matches = [
-        (int(query.casefold() in line.casefold()), len(terms.intersection(tokenize(line))), -index)
+    identifier = re.compile(rf"(?<!\w){re.escape(query)}(?!\w)") if query.isidentifier() else None
+    folded = query.casefold()
+    matches = (
+        (bool(identifier and identifier.search(line)), folded in line.casefold(),
+         len(terms.intersection(tokenize(line))), -index)
         for index, line in enumerate(lines)
-    ]
-    best = -max(matches)[2]
+    )
+    best = -max(matches)[-1]
     start, end = max(0, best - 2), min(len(lines), best + 3)
     return start + 1, end, "\n".join(lines[start:end])
 
@@ -112,7 +118,7 @@ def _search(
             "match_kind": _path_match(path, query, target),
             "matched_terms": sorted(frequencies.get(path, {})), "score": round(score, 8),
         })
-    priorities = {"exact_path": 0, "exact_filename": 1, "terms": 2}
+    priorities = {"exact_path": 0, "exact_filename": 1, "exact_stem": 2, "terms": 3}
     results.sort(key=lambda result: (priorities[result["match_kind"]], -result["score"], result["path"]))
     returned = results if limit < 0 else results[:limit]
     for result in returned:
