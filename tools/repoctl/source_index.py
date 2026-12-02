@@ -49,10 +49,12 @@ def tokenize(text: str) -> list[str]:
 
 
 def _is_record_path(path: str) -> bool:
-    parts = Path(path).parts
+    relative = Path(path)
+    parts = relative.parts
     return (
         ".repoctl-state" in parts
         or path == "docs/BOARD.md"
+        or (parts[:2] == ("docs", "evidence") and relative.match("docs/tasks/T-*.md"))
         or path.startswith(("docs/tasks/", "docs/archive/tasks/", "docs/archive/task-evidence/", "docs/knowledge/"))
     )
 
