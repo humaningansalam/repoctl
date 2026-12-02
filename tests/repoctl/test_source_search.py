@@ -29,9 +29,11 @@ def test_search_reads_actual_sources_and_keeps_records_separate(tmp_path: Path) 
     _write(tmp_path, "docs/design.md", "# Needle\nAn authored design.\n")
     _write(tmp_path, "repos/docs/tasks/scheduler.md", "# Needle scheduling\nProduct design documentation.\n")
     _write(tmp_path, "docs/archive/design.md", "An archived design about needle scheduling.\n")
+    _write(tmp_path, "docs/evidence/run/result.md", "Observed needle latency.\n")
     for path in (
         "docs/tasks/TASK-1.md", "docs/archive/tasks/TASK-2.md",
         "docs/archive/task-evidence/irrecoverable/T-2/task.md",
+        "docs/evidence/run/before/docs/tasks/T-20261021--scheduler.md",
         "docs/knowledge/records/K-1.json", "docs/BOARD.md",
     ):
         _write(tmp_path, path, "needle " * 100)
@@ -39,13 +41,13 @@ def test_search_reads_actual_sources_and_keeps_records_separate(tmp_path: Path) 
     assert problems == []
     assert {item["path"] for item in data["results"]} == {
         "repos/src/tasks.py", "repos/data/settings.json", "docs/design.md", "docs/archive/design.md",
-        "repos/docs/tasks/scheduler.md",
+        "repos/docs/tasks/scheduler.md", "docs/evidence/run/result.md",
     }
     assert data["coverage"]["status"] == "complete"
     assert not (tmp_path / ".repoctl-state").exists()
     limited, problems = search_sources(tmp_path, target=target, query="needle", limit=1)
     assert problems == []
-    assert limited["match_count"] == 5
+    assert limited["match_count"] == 6
     assert limited["returned_count"] == 1
     assert limited["truncated"] is True
 
@@ -161,6 +163,25 @@ def test_module_name_and_identifier_navigate_to_current_source(tmp_path: Path) -
         method, problems = search_sources(tmp_path, target=target, query="Rematch", limit=1)
         assert not problems
         assert "void Rematch()" in method["results"][0]["snippet"]
+
+
+def test_identifier_in_source_ranks_above_split_words_and_longer_identifiers(tmp_path: Path) -> None:
+    target = _repository(tmp_path)
+    _write(tmp_path, "docs/evidence/run.log", "night data NIGHT_DATA_EXTRA " * 100)
+    _write(tmp_path, "repos/stream.rs", "const NIGHT_DATA: u8 = 1;\n")
+    for indexed in (False, True):
+        if indexed:
+            materialize_source_index(tmp_path, target=target)
+        result, problems = search_sources(tmp_path, target=target, query="NIGHT_DATA", limit=1)
+        assert not problems
+        assert result["match_count"] == 2
+        assert result["results"][0]["path"] == "repos/stream.rs"
+        assert "const NIGHT_DATA" in result["results"][0]["snippet"]
+    _write(tmp_path, "docs/evidence/run.log", "Received NIGHT_DATA.\n")
+    _write(tmp_path, "repos/stream.rs", "// night data collected\n")
+    overlaid, problems = search_sources(tmp_path, target=target, query="NIGHT_DATA", limit=1)
+    assert not problems
+    assert overlaid["results"][0]["path"] == "docs/evidence/run.log"
 
 
 def test_unreadable_source_reports_partial_coverage(tmp_path: Path, monkeypatch) -> None:

@@ -27,11 +27,10 @@ def _path_match(path: str, query: str, target: RepoTarget) -> str:
     return "terms"
 
 
-def _snippet(text: str, terms: set[str], query: str) -> tuple[int, int, str]:
+def _snippet(text: str, terms: set[str], query: str, identifier: re.Pattern[str] | None) -> tuple[int, int, str]:
     lines = text.splitlines()
     if not lines:
         return 1, 1, ""
-    identifier = re.compile(rf"(?<!\w){re.escape(query)}(?!\w)") if query.isidentifier() else None
     folded = query.casefold()
     matches = (
         (bool(identifier and identifier.search(line)), folded in line.casefold(),
@@ -100,13 +99,26 @@ def _search(
         path for path in cached_paths if _path_match(path, query, target) != "terms"
     }
 
+    def body_for(path: str) -> str:
+        if path in candidates:
+            return candidates[path].text
+        return connection.execute("SELECT body FROM documents WHERE path=?", (path,)).fetchone()["body"]
+
+    identifier = re.compile(rf"(?<!\w){re.escape(query)}(?!\w)") if query.isidentifier() else None
+    exact_identifiers: set[str] = set()
     average_length = total_length / count if count else 1.0
     results: list[dict[str, Any]] = []
     for path in candidate_paths:
         document = candidates.get(path)
         length = cached[path]["token_count"] if document is None else document.token_count
         score = 0.0
-        for term, frequency in sorted(frequencies.get(path, {}).items()):
+        matched = frequencies.get(path, {})
+        match_kind = _path_match(path, query, target)
+        if match_kind == "terms" and identifier and terms.issubset(matched):
+            body = body_for(path)
+            if query in body and identifier.search(body):
+                exact_identifiers.add(path)
+        for term, frequency in sorted(matched.items()):
             inverse_frequency = math.log1p((count - document_frequency[term] + 0.5) / (document_frequency[term] + 0.5))
             # Standard BM25 parameters; all file kinds share the same scoring.
             score += inverse_frequency * (frequency * 2.2) / (
@@ -115,19 +127,16 @@ def _search(
         results.append({
             "path": path, "kind": cached[path]["kind"] if document is None else document.kind,
             "content_sha256": cached[path]["content_sha256"] if document is None else document.content_sha256,
-            "match_kind": _path_match(path, query, target),
-            "matched_terms": sorted(frequencies.get(path, {})), "score": round(score, 8),
+            "match_kind": match_kind, "matched_terms": sorted(matched), "score": round(score, 8),
         })
     priorities = {"exact_path": 0, "exact_filename": 1, "exact_stem": 2, "terms": 3}
-    results.sort(key=lambda result: (priorities[result["match_kind"]], -result["score"], result["path"]))
+    results.sort(key=lambda result: (
+        priorities[result["match_kind"]], result["path"] not in exact_identifiers, -result["score"], result["path"],
+    ))
     returned = results if limit < 0 else results[:limit]
     for result in returned:
         path = result["path"]
-        if path in cached_paths:
-            text = connection.execute("SELECT body FROM documents WHERE path=?", (path,)).fetchone()["body"]
-        else:
-            text = candidates[path].text
-        line_start, line_end, snippet = _snippet(text, terms, query)
+        line_start, line_end, snippet = _snippet(body_for(path), terms, query, identifier)
         result.update(line_start=line_start, line_end=line_end, snippet=snippet)
     partial = any(problem.code in {"source_unreadable", "source_changed_during_read", "source_directory_unreadable"} or problem.severity == "error" for problem in problems)
     return {
