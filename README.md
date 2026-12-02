@@ -36,7 +36,7 @@ Each Task is an editable Markdown file under `docs/tasks/`. Frontmatter contains
 
 Creation supplies metadata and a title. Add `--body-file <PATH>` to use an existing UTF-8 Markdown body, then edit the document directly as the work changes.
 
-`task list` lists open records. Use `--status done` to find completed work, another `--status` value to select that status, or `--all` to list every Task. These selections read both `docs/tasks/` and `docs/archive/tasks/`. `task resume` reads a selected Task's Handoff, or returns candidates when several Tasks are live. For Tasks with no Handoff text or current block reason, compact JSON lists the uniquely named sections for `task show <ID> --section <HEADING>`.
+`task list` lists open records. Use `--status done` to find completed work, another `--status` value to select that status, or `--all` to list every Task. These selections read both `docs/tasks/` and `docs/archive/tasks/`. `task resume` reads a selected Task's Handoff, or returns candidates when several Tasks are live. Compact JSON lists the other uniquely named sections for `task show <ID> --section <HEADING>`.
 
 `task start` sets the status to `doing`. Use `task block <ID> --reason <text>` to record what would allow work to resume. While blocked, `task resume` returns that reason alongside the authored Handoff. Starting, finishing or canceling clears the current reason and keeps the historical note. Finishing or canceling records `done` or `canceled` at the same path, preserving relative links. Each command's `--help` lists its text and file inputs.
 
