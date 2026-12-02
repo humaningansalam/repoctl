@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import string
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,8 @@ from .repositories import RepoTarget
 
 INDEX_SCHEMA = "repoctl.source-index"
 INDEX_VERSION = 1
+_TERM_BATCH_CHARS = 64 * 1024
+_TERM_SEPARATOR = re.compile(rf"[\s{re.escape(string.punctuation)}]")
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,17 @@ def tokenize(text: str) -> list[str]:
     text = re.sub(r"([A-Z])([A-Z][a-z])", r"\1 \2", text)
     text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
     return re.findall(r"[^\W_]+", text.casefold())
+
+
+def _count_source_terms(path: str, text: str) -> Counter[str]:
+    """Count in batches ending at separators that survive case folding."""
+    counts = Counter(tokenize(path))
+    start = 0
+    while boundary := _TERM_SEPARATOR.search(text, start + _TERM_BATCH_CHARS):
+        counts.update(tokenize(text[start:boundary.start()]))
+        start = boundary.end()
+    counts.update(tokenize(text[start:]))
+    return counts
 
 
 def _is_record_path(path: str) -> bool:
@@ -153,7 +167,7 @@ def read_source(source: SourceFile) -> tuple[SourceText | None, dict[str, str] |
     return SourceText(
         source.path, source.kind, text,
         "sha256:" + hashlib.sha256(raw).hexdigest(), after,
-        Counter(tokenize(source.path + "\n" + text)),
+        _count_source_terms(source.path, text),
     ), None, None
 
 

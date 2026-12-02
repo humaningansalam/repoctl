@@ -10,7 +10,7 @@ from typing import Any
 from .io import Problem
 from .repositories import RepoTarget
 from .source_index import (
-    SourceText, collect_source_files, file_signature, open_source_index,
+    collect_source_files, file_signature, open_source_index,
     read_source, source_index_path, tokenize,
 )
 
@@ -48,7 +48,7 @@ def _search(
 ) -> tuple[dict[str, Any], list[Problem]]:
     files, skipped, problems = collect_source_files(root, target=target)
     terms = set(tokenize(query))
-    cached = {
+    documents = {
         row["path"]: dict(row)
         for row in connection.execute("SELECT path, kind, signature, token_count, content_sha256 FROM documents")
     } if connection is not None else {}
@@ -59,15 +59,15 @@ def _search(
         except OSError:
             signature = ""
         if (
-            path not in cached or cached[path]["signature"] != signature
-            or cached[path]["kind"] != source.kind
+            path not in documents or documents[path]["signature"] != signature
+            or documents[path]["kind"] != source.kind
         ):
             changed.add(path)
-    deleted = set(cached) - set(files)
+    deleted = set(documents) - set(files)
     replaced = changed | deleted
-    cached_paths = set(cached) - replaced
+    cached_paths = set(documents) - replaced
     count = len(cached_paths)
-    total_length = sum(cached[path]["token_count"] for path in cached_paths)
+    total_length = sum(documents[path]["token_count"] for path in cached_paths)
     document_frequency: Counter[str] = Counter()
     frequencies: dict[str, Counter[str]] = {}
     if connection is not None:
@@ -78,7 +78,6 @@ def _search(
                 document_frequency[term] += 1
                 frequencies.setdefault(row["path"], Counter())[term] = row["frequency"]
 
-    candidates: dict[str, SourceText] = {}
     for path in sorted(changed):
         document, skip, problem = read_source(files[path])
         if skip is not None:
@@ -88,29 +87,34 @@ def _search(
         if document is None:
             continue
         count += 1
-        total_length += document.token_count
+        token_count = document.token_count
+        total_length += token_count
         matched = terms.intersection(document.terms)
         document_frequency.update(matched)
         if matched or _path_match(path, query, target) != "terms":
-            candidates[path] = document
+            documents[path] = {
+                "kind": document.kind, "content_sha256": document.content_sha256,
+                "token_count": token_count, "body": document.text,
+            }
             frequencies[path] = Counter({term: document.terms[term] for term in matched})
+        del document  # Release the full vocabulary before reading the next file.
 
-    candidate_paths = set(candidates) | set(frequencies) | {
+    candidate_paths = set(frequencies) | {
         path for path in cached_paths if _path_match(path, query, target) != "terms"
     }
 
     def body_for(path: str) -> str:
-        if path in candidates:
-            return candidates[path].text
-        return connection.execute("SELECT body FROM documents WHERE path=?", (path,)).fetchone()["body"]
+        if path in cached_paths:
+            return connection.execute("SELECT body FROM documents WHERE path=?", (path,)).fetchone()["body"]
+        return documents[path]["body"]
 
     identifier = re.compile(rf"(?<!\w){re.escape(query)}(?!\w)") if query.isidentifier() else None
     exact_identifiers: set[str] = set()
     average_length = total_length / count if count else 1.0
     results: list[dict[str, Any]] = []
     for path in candidate_paths:
-        document = candidates.get(path)
-        length = cached[path]["token_count"] if document is None else document.token_count
+        metadata = documents[path]
+        length = metadata["token_count"]
         score = 0.0
         matched = frequencies.get(path, {})
         match_kind = _path_match(path, query, target)
@@ -125,8 +129,7 @@ def _search(
                 frequency + 1.2 * (0.25 + 0.75 * length / max(average_length, 1.0))
             )
         results.append({
-            "path": path, "kind": cached[path]["kind"] if document is None else document.kind,
-            "content_sha256": cached[path]["content_sha256"] if document is None else document.content_sha256,
+            "path": path, "kind": metadata["kind"], "content_sha256": metadata["content_sha256"],
             "match_kind": match_kind, "matched_terms": sorted(matched), "score": round(score, 8),
         })
     priorities = {"exact_path": 0, "exact_filename": 1, "exact_stem": 2, "terms": 3}
