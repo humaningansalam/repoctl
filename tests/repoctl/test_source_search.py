@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+from collections import Counter
 from pathlib import Path
 
+from tools.repoctl import source_index
 from tools.repoctl.repositories import RepoTarget
 from tools.repoctl.source_index import materialize_source_index, source_index_path
 from tools.repoctl.source_search import search_sources
@@ -20,6 +22,25 @@ def _write(root: Path, path: str, text: str) -> None:
     destination = root / path
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(text, encoding="utf-8")
+
+
+def test_large_single_line_source_counts_complete_tokens_in_batches(tmp_path: Path, monkeypatch) -> None:
+    path = "docs/evidence/HTTPTrace.log"
+    text = "XMLHttp_한글,Straße:" * 12_000 + "a" * 70_000 + "\u0345end"
+    _write(tmp_path, path, text)
+    source = source_index.SourceFile(path, tmp_path / path, "text")
+    tokenize = source_index.tokenize
+    batch_lengths = []
+
+    def measure_batch(batch: str) -> list[str]:
+        batch_lengths.append(len(batch))
+        return tokenize(batch)
+
+    monkeypatch.setattr(source_index, "tokenize", measure_batch)
+    document, skipped, problem = source_index.read_source(source)
+    assert document is not None and skipped is None and problem is None
+    assert document.terms == Counter(tokenize(source.path + "\n" + text))
+    assert max(batch_lengths) < len(text)
 
 
 def test_search_reads_actual_sources_and_keeps_records_separate(tmp_path: Path) -> None:
