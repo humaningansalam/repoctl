@@ -16,6 +16,12 @@ Pass `--json` to receive a command result as one object:
 
 Successful commands exit with status 0. A result containing problems exits with status 1. Rejected arguments and command failures exit with status 2.
 
+## Local debugging
+
+With `"debug_mode": true` in the workspace's `docs/repoctl.json`, commands that reach execution append their name, duration, exit status and diagnostic codes to `docs/tasks/.repoctl-state/debug/events.jsonl`. Task selection and source or Knowledge queries also record their outcome and up to 32 returned paths. Search text, snippets and Task prose stay out of the journal.
+
+`debug summary --json` reads this journal, including existing v1 and v2 events. It reports capture status, retained dates, counts by command and invalid entries. The journal rotates at 8 MiB. A missing or false setting disables writes. The summary is read-only.
+
 ## Task results
 
 Task identity includes `id`, `title`, `status`, `path`, `repo_id` and `parent`. Task paths are relative to the workspace.

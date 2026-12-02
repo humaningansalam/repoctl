@@ -260,7 +260,7 @@ def _layout_from_settings(root: Path, settings: dict[str, Any]) -> RepoLayout:
 
 
 def repo_layout(root: Path) -> RepoLayout:
-    return _layout_from_settings(root, _load_settings(root))
+    return _layout_from_settings(root, load_workspace_settings(root))
 
 
 def default_repo_target(root: Path, *, layout: RepoLayout | None = None) -> RepoTarget | None:
@@ -345,7 +345,7 @@ def adopt_repositories(root: Path, *, all_candidates: bool = False, path: str = 
         selected = [(repo_id or ("main" if rel == "repos" else _suggested_id_for_candidate(rel)), rel)]
     if not selected:
         raise RepoctlError("no repository candidates to adopt")
-    settings = _load_settings(root)
+    settings = load_workspace_settings(root)
     entries = [{"id": target.id, "path": target.display_path} for target in layout.targets]
     for identity, rel in selected:
         _target(root, identity, rel, identity_source="pinned")
@@ -356,7 +356,7 @@ def adopt_repositories(root: Path, *, all_candidates: bool = False, path: str = 
     return validated
 
 
-def _load_settings(root: Path) -> dict[str, Any]:
+def load_workspace_settings(root: Path) -> dict[str, Any]:
     path = root / "docs/repoctl.json"
     if not path.exists():
         return {}
