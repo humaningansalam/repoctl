@@ -9,7 +9,7 @@ from typing import Any
 from .graph_model import GraphNode, GraphSnapshot
 from .git import normalize_repo_path
 from .path_roles import is_test_path
-from .repositories import RepoTarget
+from .repositories import RepoSelectorStatus, RepoTarget, resolve_repo_selector_path
 
 _HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "trace"})
 _ROUTE_METHODS = _HTTP_METHODS | {"route", "api_route"}
@@ -449,8 +449,6 @@ def query_graph_workflow(
     """Return source-anchored navigation without treating candidates as precise edges."""
     if bool(route) == bool(symbol):
         return {"status": "invalid", "problem": "choose exactly one --route or --symbol"}
-    if in_file and (normalize_repo_path(in_file) != in_file or in_file.startswith("/")):
-        return {"status": "invalid", "problem": "--in-file must be a normalized repository-relative file"}
     freshness = freshness or {}
     stale = set(freshness.get("stale_paths") or [])
     symbols, nodes = _node_path_index(snapshot)
@@ -461,9 +459,21 @@ def query_graph_workflow(
     }
     changed = {str(path) for path in freshness.get("changed_paths") or [] if isinstance(path, str)}
     # A stale, nearly empty Graph can still point at changed current files.
-    all_files = sorted(graph_files | changed)
+    known_files = graph_files | changed
+    all_files = sorted(known_files)
     # A current file missing from a stale Graph is still a valid exact seed.
     if in_file:
+        selection = resolve_repo_selector_path(
+            in_file, repository_path=target.display_path, known_paths=known_files, current_root=target.root_path,
+        )
+        if selection.status == RepoSelectorStatus.INVALID:
+            return {"status": "invalid", "problem": "--in-file must be a relative file in the selected repository"}
+        if selection.status == RepoSelectorStatus.AMBIGUOUS:
+            return {
+                "status": "ambiguous", "candidates": list(selection.candidates),
+                "warnings": ["--in-file matches both a repository-relative and a workspace-relative path."],
+            }
+        in_file = selection.path
         files = [in_file, *(path for path in all_files if path != in_file)]
     else:
         files = all_files

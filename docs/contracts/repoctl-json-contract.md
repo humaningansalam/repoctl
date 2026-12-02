@@ -56,6 +56,6 @@ Record `status` is `active` or `superseded`. `source_statuses` independently obs
 
 ## Source navigation
 
-Source-operation paths are relative to the selected repository, or to the workspace when `--workspace` is selected. `graph search` returns matching source snippets. Typed Graph queries include relationship resolution and analysis coverage.
+`graph search` returns workspace-relative paths and matching snippets. Graph relationships use repository-relative paths. A repository file returned by search can be passed directly to `graph query --file` or `graph workflow --in-file` for the same repository.
 
 The [Graph contract](repoctl-graph-contract.md) defines the source-search and relationship results. Use each command's `--help` for its selectors and optional fields.
