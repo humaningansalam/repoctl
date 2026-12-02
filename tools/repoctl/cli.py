@@ -294,7 +294,7 @@ def cmd_graph_workflow(args: argparse.Namespace) -> int:
                                   symbol=args.symbol or "", in_file=args.in_file, freshness=freshness)
     if result["status"] in {"invalid", "ambiguous"}:
         problems.append(Problem("error", "graph_workflow_" + result["status"],
-                                result.get("problem", "Multiple matches; select a file or qualified symbol.")))
+                                result["problem"] if result["status"] == "invalid" else result["warnings"][0]))
     data = {"result": result, "query_status": result["status"], "repository": target.to_dict(),
              "completeness": snapshot.completeness,
             "materialization": meta.get("materialization", {}),
