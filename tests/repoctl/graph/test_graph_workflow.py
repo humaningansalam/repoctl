@@ -11,6 +11,7 @@ from tools.repoctl import graph_workflow as workflow
 from tools.repoctl.graph_model import GraphEdge, GraphNode, GraphSnapshot, file_id
 from tools.repoctl.graph_store import materialize_graph
 from tools.repoctl.repositories import RepoTarget
+from tests.repoctl.workspace.test_check import run_json
 
 
 def _write(repo: Path, path: str, source: str) -> None:
@@ -49,6 +50,39 @@ def _build(tmp_path: Path, sources: dict[str, str]) -> tuple[Path, GraphSnapshot
     assert snapshot is not None
     assert not [problem for problem in problems if problem.severity == "error"]
     return repo, snapshot
+
+
+def test_workflow_follows_a_search_result_in_the_selected_repository(tmp_path, capsys) -> None:
+    repo = tmp_path / "repos/client"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    _write(tmp_path, "docs/repoctl.json", '{"repositories":[{"id":"client","path":"repos/client"}]}')
+    _write(repo, "src/parse.py", "def decode():\n    return 1\n")
+    _write(repo, "shared.py", "def select(): pass\n")
+    _write(repo, "repos/client/shared.py", "def select(): pass\n")
+    code, missing = run_json(tmp_path, capsys, "graph", "workflow", "--repo-id", "client", "--symbol", "decode")
+    assert code == 1 and "graph build --repo-id client" in missing["problems"][0]["message"]
+    assert run_json(tmp_path, capsys, "graph", "build", "--repo-id", "client")[0] == 0
+    code, found = run_json(tmp_path, capsys, "graph", "search", "parse.py", "--repo-id", "client")
+    assert code == 0
+    selected = found["data"]["results"][0]["path"]
+    assert selected == "repos/client/src/parse.py"
+    code, result = run_json(tmp_path, capsys, "graph", "workflow", "--repo-id", "client",
+                            "--symbol", "decode", "--in-file", selected)
+    assert code == 0 and result["data"]["result"]["stages"]["implementation"][0]["path"] == "src/parse.py"
+    code, ambiguous = run_json(tmp_path, capsys, "graph", "workflow", "--repo-id", "client",
+                               "--symbol", "select", "--in-file", "repos/client/shared.py")
+    assert code == 1 and set(ambiguous["data"]["result"]["candidates"]) == {"shared.py", "repos/client/shared.py"}
+
+
+def test_workflow_resolves_live_files_missing_from_the_graph(tmp_path) -> None:
+    _write(tmp_path, "repos/fresh.py", "@router.get('/fresh')\ndef view(): pass\n")
+    result = _query(tmp_path, _snapshot([]), route="/fresh", in_file="repos/fresh.py")
+    assert result["stages"]["entrypoints"][0]["path"] == "repos/fresh.py"
+    _write(tmp_path, "fresh.py", "@router.get('/fresh')\ndef view(): pass\n")
+    ambiguous = _query(tmp_path, _snapshot(["fresh.py"]), route="/fresh", in_file="repos/fresh.py")
+    assert ambiguous["status"] == "ambiguous"
+    assert set(ambiguous["candidates"]) == {"fresh.py", "repos/fresh.py"}
 
 
 def test_route_navigation_uses_provider_calls_and_exact_http_requests(tmp_path) -> None:

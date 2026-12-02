@@ -105,6 +105,7 @@ def resolve_repo_selector_path(
     *,
     repository_path: str = "",
     known_paths: set[str] | None = None,
+    current_root: Path | None = None,
 ) -> RepoSelectorResolution:
     """Resolve repo-relative and selected workspace-relative selectors without guessing."""
     raw = value.strip()
@@ -124,7 +125,10 @@ def resolve_repo_selector_path(
     candidates = tuple(dict.fromkeys(path for path in (normalized, workspace_candidate) if path))
     if known_paths is None:
         return RepoSelectorResolution(RepoSelectorStatus.RESOLVED, workspace_candidate or normalized)
-    existing = tuple(path for path in candidates if path in known_paths)
+    existing = tuple(
+        path for path in candidates
+        if path in known_paths or (current_root is not None and (current_root / path).is_file())
+    )
     if len(existing) > 1:
         return RepoSelectorResolution(RepoSelectorStatus.AMBIGUOUS, candidates=existing)
     if existing:
