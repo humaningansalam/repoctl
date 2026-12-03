@@ -25,7 +25,7 @@ Search is read-only. It can scan current files without a saved index. When an in
 
 A resolved edge has supporting syntax or analyzer evidence. Unresolved and ambiguous relations retain the analyzer's candidates and reasons. Dynamic calls do not establish a target unless the provider resolves it. Each provider reports the files it analyzed, failed to analyze, or does not support.
 
-Client RPC ownership follows the active SQL FUNCTION definitions after CREATE/REPLACE/DROP events in source-path and line order; relationships between SQL migration files use definitions in preceding files.
+Client RPC ownership follows SQL FUNCTION definitions and top-level CREATE/REPLACE/DROP events in source-path and line order. A stored routine's body contributes references; defining that routine does not execute its body or change another function's ownership. Relationships between SQL migration files use definitions in preceding files.
 
 Graph queries report snapshot freshness. A stale snapshot still describes the earlier inputs; refresh it explicitly to analyze current source. Read failures are reported as unavailable inputs and never converted into a content hash.
 

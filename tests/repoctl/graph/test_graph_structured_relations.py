@@ -575,3 +575,232 @@ def test_structured_parse_failures_are_reported_as_failed_coverage(tmp_path: Pat
 
     assert coverage["analyzed_paths"] == []
     assert coverage["failed_paths"] == ["bad.py", "bad.sh"]
+
+
+def _rpc_cli_fixture(tmp_path: Path, monkeypatch, capsys):
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    (repo / "sql").mkdir()
+    (repo / "client.py").write_text(
+        "from supabase import create_client\n"
+        "client = create_client('url', 'key')\n"
+        "client.rpc('reconcile', {'id': 1})\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
+
+    def command(*args: str) -> dict:
+        assert main([*args, "--json"]) == 0
+        return json.loads(capsys.readouterr().out)["data"]
+
+    return repo, command
+
+
+def _rpc_cli_paths(data: dict) -> list[dict]:
+    assert data["freshness"]["status"] == "current"
+    coverage = data["completeness"]["provider_coverage"]["structured_relations"]
+    assert coverage["status"] == "complete"
+    assert coverage["failed_paths"] == []
+    return [
+        path for path in data["result"]["paths"]
+        if path["edge"] == "USES_FILE"
+        and any(item["relation"] == "sql_rpc_dependency" for item in path["source"]["facts"]["relations"])
+    ]
+
+
+@pytest.mark.parametrize(
+    "prefix, suffix",
+    [
+        ("DROP FUNCTION IF EXISTS public.reconcile(integer);\n", ""),
+        ("DROP FUNCTION IF EXISTS public.reconcile(pg_catalog.int4);\n", ""),
+        ("", "DROP FUNCTION IF EXISTS public.reconcile(text);\n"),
+        ("", "DROP FUNCTION IF EXISTS public.reconcile(text), public.reconcile(bigint);\n"),
+    ],
+    ids=["initial_drop", "initial_alias_drop", "missing_overload", "missing_overloads"],
+)
+def test_client_rpc_guarded_drop_keeps_active_function(
+    tmp_path: Path, monkeypatch, capsys, prefix: str, suffix: str,
+) -> None:
+    repo, command = _rpc_cli_fixture(tmp_path, monkeypatch, capsys)
+    (repo / "sql/001.sql").write_text(
+        prefix
+        + "CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;\n"
+        + suffix,
+        encoding="utf-8",
+    )
+    command("graph", "build")
+    paths = _rpc_cli_paths(command("graph", "query", "--file", "client.py"))
+    assert [path["to"]["path"] for path in paths] == ["sql/001.sql"]
+    assert paths[0]["source"]["assertion"] == "resolved"
+    assert command("graph", "build")["materialization"]["status"] == "reused"
+    assert [path["to"]["path"] for path in _rpc_cli_paths(command("graph", "query", "--file", "client.py"))] == ["sql/001.sql"]
+
+
+@pytest.mark.parametrize("body_form", ["dollar", "single_quote", "atomic"])
+def test_client_rpc_function_bodies_preserve_references_without_applying_ddl(
+    tmp_path: Path, monkeypatch, capsys, body_form: str,
+) -> None:
+    repo, command = _rpc_cli_fixture(tmp_path, monkeypatch, capsys)
+    (repo / "client.py").write_text(
+        (repo / "client.py").read_text(encoding="utf-8") + "client.rpc('ghost', {'id': 1})\n",
+        encoding="utf-8",
+    )
+    (repo / "sql/001.sql").write_text(
+        "CREATE TABLE public.jobs (id integer);\n"
+        "CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;\n",
+        encoding="utf-8",
+    )
+    statements = (
+        "  INSERT INTO public.jobs (id) VALUES (1);\n"
+        "  DROP FUNCTION public.reconcile(integer);\n"
+    )
+    if body_form == "dollar":
+        cleanup = "CREATE FUNCTION public.cleanup() RETURNS void LANGUAGE plpgsql AS $$\nBEGIN\n" + statements + "END;\n$$;\n"
+    elif body_form == "single_quote":
+        cleanup = "CREATE FUNCTION public.cleanup() RETURNS void LANGUAGE plpgsql AS '\nBEGIN\n" + statements + "END;\n';\n"
+    else:
+        cleanup = "CREATE FUNCTION public.cleanup() RETURNS void LANGUAGE sql BEGIN ATOMIC\n" + statements + "END;\n"
+    (repo / "sql/002.sql").write_text(cleanup, encoding="utf-8")
+    (repo / "sql/003.sql").write_text(
+        "CREATE FUNCTION public.install() RETURNS void LANGUAGE plpgsql AS $outer$\n"
+        "BEGIN\n"
+        "  CREATE FUNCTION public.ghost(id integer) RETURNS integer LANGUAGE sql AS $inner$ SELECT id; $inner$;\n"
+        "END;\n$outer$;\n"
+        "SELECT $data$ CREATE FUNCTION public.ghost(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$; $data$;\n",
+        encoding="utf-8",
+    )
+
+    command("graph", "build")
+    rpc_paths = _rpc_cli_paths(command("graph", "query", "--file", "client.py"))
+    assert [path["to"]["path"] for path in rpc_paths] == ["sql/001.sql"]
+    assert {item["reference"] for path in rpc_paths for item in path["source"]["facts"]["relations"]} == {"reconcile"}
+
+    dependencies = command("graph", "query", "--file", "sql/002.sql")
+    body_relations = [
+        relation for path in dependencies["result"]["paths"]
+        if path["edge"] == "USES_FILE" and path["to"]["path"] == "sql/001.sql"
+        for relation in path["source"]["facts"]["relations"]
+        if relation["relation"] == "sql_schema_dependency" and relation["reference"] == "public.jobs"
+    ]
+    assert body_relations
+    assert {relation["line"] for relation in body_relations} == {
+        next(index for index, line in enumerate(cleanup.split("\n"), 1) if "INSERT INTO" in line)
+    }
+    assert command("graph", "build")["materialization"]["status"] == "reused"
+    assert [path["to"]["path"] for path in _rpc_cli_paths(command("graph", "query", "--file", "client.py"))] == ["sql/001.sql"]
+
+
+@pytest.mark.parametrize(
+    "created_parameter, changed_type, operation, expected_owner",
+    [
+        ("id integer", "int4", "drop", None),
+        ("id integer", 'pg_catalog."int4"', "drop", None),
+        ('id "int4"', "integer", "drop", None),
+        ("id boolean", "bool", "drop", None),
+        ("id numeric(12, 2)", "decimal", "drop", None),
+        ("id character(8)", "bpchar", "drop", None),
+        ("id character varying(8)", "varchar", "drop", None),
+        ("id bit varying(8)", "varbit", "drop", None),
+        ("id float(24)", "real", "drop", None),
+        ("id float(53)", "double precision", "drop", None),
+        ("id time(4) with time zone", "timetz", "drop", None),
+        ("id timestamp(4) without time zone", "timestamp", "drop", None),
+        ("id integer[2][3]", "int4 ARRAY", "drop", None),
+        ("id integer[]", "pg_catalog._int4", "drop", None),
+        ('"integer" integer DEFAULT 0', "pg_catalog.int4", "drop", None),
+        ("id integer", "pg_catalog.int4", "replace", "sql/002.sql"),
+        ("id varchar(10)", "character varying", "replace", "sql/002.sql"),
+        ('id "integer"', "integer", "drop", "sql/001.sql"),
+        ('id "INT4"', "integer", "drop", "sql/001.sql"),
+        ("id public.int4", "pg_catalog.int4", "drop", "sql/001.sql"),
+        ('id "char"', "char", "drop", "sql/001.sql"),
+        ('id public."Thing"', "public.thing", "drop", "sql/001.sql"),
+        ('id public."thing"', "public.thing", "drop", None),
+        ("id integer[]", "integer", "drop", "sql/001.sql"),
+        ("id thing", "public.thing", "drop", None),
+    ],
+    ids=[
+        "integer_alias", "qualified_quoted_catalog", "quoted_catalog_name", "boolean_alias",
+        "numeric_typmod", "character_typmod", "varchar_typmod", "bit_varying",
+        "float4_precision", "float8_precision", "time_zone", "timestamp_precision",
+        "array_dimensions", "catalog_array_name", "quoted_parameter_name",
+        "replace_alias", "replace_typmod", "quoted_sql_alias_is_user_type",
+        "quoted_uppercase_is_user_type", "qualified_user_type", "quoted_char_is_internal_type",
+        "quoted_case_distinct", "quoted_lowercase_equal", "array_scalar_distinct",
+        "user_type_search_path_uncertain",
+    ],
+)
+def test_client_rpc_type_identity_handles_aliases_and_quoted_names(
+    tmp_path: Path, monkeypatch, capsys, created_parameter: str, changed_type: str,
+    operation: str, expected_owner: str | None,
+) -> None:
+    repo, command = _rpc_cli_fixture(tmp_path, monkeypatch, capsys)
+    (repo / "sql/001.sql").write_text(
+        'CREATE TYPE public."integer" AS ENUM (\'value\');\n'
+        'CREATE TYPE public."INT4" AS ENUM (\'value\');\n'
+        "CREATE TYPE public.int4 AS ENUM ('value');\n"
+        'CREATE TYPE public."Thing" AS ENUM (\'value\');\n'
+        "CREATE TYPE public.thing AS ENUM ('value');\n"
+        f"CREATE FUNCTION public.reconcile({created_parameter}) RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n",
+        encoding="utf-8",
+    )
+    command("graph", "build")
+    assert [path["to"]["path"] for path in _rpc_cli_paths(command("graph", "query", "--file", "client.py"))] == ["sql/001.sql"]
+
+    if operation == "replace":
+        change = f"CREATE OR REPLACE FUNCTION public.reconcile(id {changed_type}) RETURNS void LANGUAGE sql AS $$ SELECT 2; $$;\n"
+    else:
+        change = f"DROP FUNCTION IF EXISTS public.reconcile({changed_type});\n"
+    (repo / "sql/002.sql").write_text(change, encoding="utf-8")
+    assert command("graph", "build")["materialization"]["status"] == "updated"
+    expected = [expected_owner] if expected_owner else []
+    assert [path["to"]["path"] for path in _rpc_cli_paths(command("graph", "query", "--file", "client.py"))] == expected
+    assert command("graph", "build")["materialization"]["status"] == "reused"
+    assert [path["to"]["path"] for path in _rpc_cli_paths(command("graph", "query", "--file", "client.py"))] == expected
+
+
+@pytest.mark.parametrize(
+    "setting, replacement_type, expected_owner",
+    [
+        ("SET search_path = custom, pg_catalog;", "int4", None),
+        ("SET search_path = custom, pg_catalog;", '"int4"', None),
+        ("SET search_path = custom, pg_catalog;", "integer", "sql/003.sql"),
+        ("SET search_path = custom, pg_catalog;", 'pg_catalog."int4"', "sql/003.sql"),
+        ("SET search_path = custom;", "int4", "sql/003.sql"),
+        ("SET search_path = pg_catalog, custom;", "int4", "sql/003.sql"),
+        ("SET search_path TO 'custom, pg_catalog';", "int4", None),
+        ("SET LOCAL search_path = public;", "int4", "sql/003.sql"),
+        ("BEGIN; SET LOCAL search_path = custom, pg_catalog;", "int4", None),
+        ("BEGIN; SET LOCAL search_path = custom, pg_catalog; COMMIT;", "int4", "sql/003.sql"),
+    ],
+    ids=[
+        "shadowed_catalog_name", "shadowed_quoted_catalog_name", "sql_alias_is_fixed",
+        "qualified_catalog_is_fixed", "implicit_catalog_first", "explicit_catalog_first",
+        "string_search_path", "local_catalog_first", "local_catalog_shadowed", "local_commit_restores",
+    ],
+)
+def test_client_rpc_catalog_name_resolution_respects_observed_search_path(
+    tmp_path: Path, monkeypatch, capsys, setting: str, replacement_type: str,
+    expected_owner: str | None,
+) -> None:
+    repo, command = _rpc_cli_fixture(tmp_path, monkeypatch, capsys)
+    (repo / "sql/001.sql").write_text(
+        "CREATE SCHEMA custom;\n"
+        "CREATE TYPE custom.int4 AS ENUM ('value');\n"
+        "CREATE FUNCTION public.reconcile(id integer) RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n",
+        encoding="utf-8",
+    )
+    command("graph", "build")
+    assert [path["to"]["path"] for path in _rpc_cli_paths(command("graph", "query", "--file", "client.py"))] == ["sql/001.sql"]
+
+    (repo / "sql/002.sql").write_text(setting + "\n", encoding="utf-8")
+    (repo / "sql/003.sql").write_text(
+        f"CREATE OR REPLACE FUNCTION public.reconcile(id {replacement_type}) RETURNS void LANGUAGE sql AS $$ SELECT 2; $$;\n",
+        encoding="utf-8",
+    )
+    assert command("graph", "build")["materialization"]["status"] == "updated"
+    expected = [expected_owner] if expected_owner else []
+    assert [path["to"]["path"] for path in _rpc_cli_paths(command("graph", "query", "--file", "client.py"))] == expected
+    assert command("graph", "build")["materialization"]["status"] == "reused"
+    assert [path["to"]["path"] for path in _rpc_cli_paths(command("graph", "query", "--file", "client.py"))] == expected

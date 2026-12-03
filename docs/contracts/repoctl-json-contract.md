@@ -42,7 +42,13 @@ For a selected Task, compact `task resume --json` lists the uniquely named level
 
 Task statuses are `todo`, `doing`, `blocked`, `done` and `canceled`. Finishing and canceling update the selected document in place. Task selection reads `docs/tasks/` and `docs/archive/tasks/`; location does not determine status. Parent and dependency fields describe relationships; each Task changes status independently.
 
-`task create --body-file` reads an authored UTF-8 Markdown body. Lifecycle commands retain the Task path and authored body. Explicit finish summaries and block/cancel reasons are appended as notes. A supplied block reason is also the current `blocked_reason` in Task frontmatter. Repeating the same block preserves the note. A new reason replaces the current one, and leaving `blocked` clears it. On resume, a blocked Task without an explicit current reason returns `null`, including older Tasks with only historical notes.
+`task create --body-file` reads an authored UTF-8 Markdown body. Lifecycle commands retain the Task path and authored body. Titles, finish summaries and block/cancel reasons are plain text; notes are recorded in Execution Log at a document block boundary. If a trailing code or HTML block would absorb a new section, the section is placed before its containing section, or before an unsectioned body. A supplied block reason is also the current `blocked_reason` in Task frontmatter. Repeating the same block preserves the note. A new reason replaces the current one, and leaving `blocked` clears it. On resume, a blocked Task without an explicit current reason returns `null`.
+
+## Backlog results
+
+`backlog list` returns `items`; `add`, `show` and `remove` return `item`. Each item includes its ID, plain-text `title`, Markdown `raw` and source line range. `--body-file` supplies authored Markdown; its whitespace is retained inside the list item. Addition returns the item at the new insertion position.
+
+Task and Backlog edits compare the original contents immediately before publishing. A detected change leaves the current document untouched and returns an error. Replacing an existing document preserves its file permissions.
 
 ## Knowledge results
 

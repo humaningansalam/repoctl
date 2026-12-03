@@ -11,17 +11,15 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .io import Problem, RepoctlError, atomic_write
+from .io import Problem, RepoctlError, publish_text
 from .markdown import (
-    append_section_entry, find_section, parse_frontmatter,
-    replace_frontmatter_line, section_ranges,
+    record_section_entry, find_section, parse_frontmatter,
+    replace_frontmatter_line, section_ranges, serialize_plain_text,
 )
 
 OPEN_STATUSES = {"todo", "doing", "blocked"}
 CLOSED_STATUSES = {"done", "canceled"}
 TASK_STATUSES = OPEN_STATUSES | CLOSED_STATUSES
-# Existing readers split Unicode line separators and scan documents for HTML comments.
-_SCALAR_ESCAPES = str.maketrans({"\x85": r"\u0085", "\u2028": r"\u2028", "\u2029": r"\u2029", "<": r"\u003c"})
 
 
 @dataclass(frozen=True)
@@ -160,13 +158,8 @@ class TaskEdit:
 def apply_task_edit(root: Path, edit: TaskEdit) -> None:
     path = root / edit.path
     _contained_path(root, path)
-    if edit.original_text is None:
-        if path.exists():
-            raise RepoctlError("Task destination already exists", code="destination_exists", path=edit.path)
-    elif path.read_bytes() != edit.original_text.encode("utf-8"):
-        raise RepoctlError("Task changed after it was read; retry with the current document", code="task_changed", path=edit.path)
-    if edit.text != edit.original_text:
-        atomic_write(path, edit.text)
+    publish_text(path, edit.text, original_text=edit.original_text,
+                 changed_code="task_changed", display_path=edit.path)
 
 
 def utc_stamp() -> str:
@@ -202,12 +195,12 @@ def prepare_task_create(
     if depends_on:
         fields["depends_on"] = list(depends_on)
     front = "---\n" + "".join(
-        f"{key}: {json.dumps(value, ensure_ascii=False).translate(_SCALAR_ESCAPES)}\n"
+        f"{key}: {json.dumps(value, ensure_ascii=False)}\n"
         for key, value in fields.items()
     ) + "---\n"
     return TaskEdit(
         task_id, f"docs/tasks/{task_id}--{slug}.md",
-        front + (f"\n# {title}\n" if body is None else body),
+        front + (f"\n# {serialize_plain_text(title)}\n" if body is None else body),
     )
 
 
@@ -233,9 +226,9 @@ def _prepare_status_change(task: Task, status: str, *, note: str = "") -> TaskEd
         text = replace_frontmatter_line(text, "blocked_reason", None)
     if note.strip() and (status != "blocked" or note != task.blocked_reason):
         if status == "blocked":
-            scalar = json.dumps(note, ensure_ascii=False).translate(_SCALAR_ESCAPES)
+            scalar = json.dumps(note, ensure_ascii=False)
             text = replace_frontmatter_line(text, "blocked_reason", scalar)
-        text = _append_lifecycle_note(text, note)
+        text = _record_lifecycle_note(text, note)
     return TaskEdit(task.id, task.rel_path, text, original)
 
 
@@ -255,11 +248,11 @@ def prepare_task_block(root: Path, task_id: str, *, reason: str = "") -> TaskEdi
     return _prepare_status_change(_open_task(root, task_id), "blocked", note=reason)
 
 
-def _append_lifecycle_note(text: str, message: str) -> str:
-    lines = message.replace("<!--", "&lt;!--").strip("\r\n").splitlines()
-    entry = f"- {utc_stamp()}: {lines[0]}" + "".join("\n    " + line for line in lines[1:])
+def _record_lifecycle_note(text: str, message: str) -> str:
+    message = re.sub(r"\r\n?|\n", "\n", message.strip("\r\n"))
+    entry = f"{utc_stamp()}: {serialize_plain_text(message)}"
     _, body = parse_frontmatter(text)
-    return text[:len(text) - len(body)] + append_section_entry(body, "Execution Log", entry)
+    return text[:len(text) - len(body)] + record_section_entry(body, "Execution Log", entry)
 
 
 def task_handoff_body(task: Task) -> str | None:

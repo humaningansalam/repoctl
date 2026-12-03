@@ -5,7 +5,10 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from .io import RepoctlError
-from .markdown import find_section, list_item_ranges
+from .markdown import (
+    document_block_ranges, find_section, inline_plain_text, insert_document_block,
+    list_item_ranges, serialize_plain_text,
+)
 
 
 @dataclass(frozen=True)
@@ -34,7 +37,7 @@ def read_backlog_items(board_text: str) -> list[BacklogItem]:
             continue
         end = min(end, section.end)
         raw = board_text[start:end].rstrip("\r\n")
-        title = re.split(r"\r\n?|\n", raw, maxsplit=1)[0][2:].strip()
+        title = inline_plain_text(re.split(r"\r\n?|\n", raw, maxsplit=1)[0][2:].strip())
         line_start = len(re.findall(r"\r\n?|\n", board_text[:start])) + 1
         line_end = line_start + len(re.findall(r"\r\n?|\n", raw))
         items.append(BacklogItem(_backlog_id(raw), title, raw, line_start, line_end, start, end))
@@ -50,25 +53,33 @@ def resolve_backlog_item(board_text: str, backlog_id: str) -> BacklogItem:
     return matches[0]
 
 
-def append_backlog_item(board_text: str, title: str, body: str = "") -> str:
+def add_backlog_item(board_text: str, title: str, body: str = "") -> tuple[str, BacklogItem]:
     if not title.strip() or any(char in title for char in "\r\n\x00"):
         raise RepoctlError("Backlog title must be a nonempty single line", code="invalid_title")
     section = find_section(board_text, "Backlog")
-    raw = f"- {title.strip()}"
-    body = body.strip("\r\n")
+    raw = f"-   {serialize_plain_text(title.strip())}"
     if body:
         lines = re.split(r"\r\n?|\n", body)
-        raw += "\n" + "\n".join(f"  {line}" if line else "" for line in lines)
-    newline_match = re.search(r"\r\n?|\n", board_text)
-    newline = newline_match.group() if newline_match else "\n"
-    insert = raw.replace("\n", newline) + newline
-    prefix = board_text[: section.end]
-    suffix = board_text[section.end :]
-    if prefix and not prefix.endswith(("\r", "\n")):
-        prefix += newline
-    if prefix[section.body_start :] and not prefix.endswith(newline * 2):
-        insert = newline + insert
-    return prefix + insert + suffix
+        raw += "\n\n" + "\n".join(f"    {line}" if line else "" for line in lines)
+    def insert_at(position: int) -> tuple[str, BacklogItem] | None:
+        updated, inserted_start = insert_document_block(board_text, position, raw)
+        created = [item for item in read_backlog_items(updated) if item.start == inserted_start]
+        if len(created) == 1 and created[0].title == title.strip():
+            return updated, created[0]
+        return None
+
+    added = insert_at(section.end)
+    if added is not None:
+        return added
+    blocks = [
+        start for start, _end in document_block_ranges(board_text)
+        if section.body_start <= start < section.end
+    ]
+    if blocks:
+        added = insert_at(blocks[-1])
+        if added is not None:
+            return added
+    raise RepoctlError("New Backlog item could not be represented in this document", code="backlog_add_failed")
 
 
 def remove_backlog_item(board_text: str, backlog_id: str) -> tuple[str, BacklogItem]:

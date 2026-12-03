@@ -346,7 +346,7 @@ def test_dart_rpc_provider_unavailability_is_typed_and_has_no_fallback(tmp_path:
     assert "rpc" in result.failures[0].capability
 
 
-def test_unmatched_drop_signature_fails_closed_instead_of_linking_stale_function(tmp_path: Path) -> None:
+def test_builtin_alias_drop_removes_function_without_stale_rpc_candidate(tmp_path: Path) -> None:
     repo = tmp_path / "repos"
     (repo / "lib").mkdir(parents=True)
     (repo / "sql").mkdir()
@@ -394,8 +394,8 @@ def test_unmatched_drop_signature_fails_closed_instead_of_linking_stale_function
     )
 
     assert len(result.rpc_resolutions) == 1
-    assert result.rpc_resolutions[0].outcome.value == "incomplete"
-    assert result.rpc_resolutions[0].reason_code == "sql_lifecycle_incomplete"
+    assert result.rpc_resolutions[0].outcome.value == "unresolved"
+    assert result.rpc_resolutions[0].reason_code == "routine_not_found"
     assert not [relation for relation in result.relations if relation.from_path == "lib/client.dart"]
 
 

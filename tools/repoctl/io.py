@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 import time
 import uuid
 from contextlib import contextmanager
@@ -122,6 +123,39 @@ def atomic_write(path: Path, text: str) -> None:
         raise
 
 
+def publish_text(
+    path: Path, text: str, *, original_text: str | None,
+    changed_code: str = "document_changed", display_path: str | None = None,
+) -> None:
+    """Publish an edit only while its observed document is still current."""
+    path = Path(path)
+    _reject_symlinked_parent_chain(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = write_temporary_text(path, text) if text != original_text else None
+    label = display_path if display_path is not None else path.as_posix()
+    try:
+        try:
+            current = path.read_bytes()
+        except FileNotFoundError:
+            current = None
+        if original_text is None:
+            if current is not None or path.is_symlink():
+                raise RepoctlError(
+                    "Document destination already exists",
+                    code="destination_exists", path=label,
+                )
+        elif current != original_text.encode("utf-8"):
+            raise RepoctlError(
+                "Document changed after it was read; retry with the current document",
+                code=changed_code, path=label,
+            )
+        if temporary is not None:
+            os.replace(temporary, path)
+    finally:
+        if temporary is not None and temporary.exists() and not temporary.is_symlink():
+            temporary.unlink()
+
+
 def _reject_symlinked_parent_chain(path: Path) -> None:
     """Never let a state write cross an existing symlinked path component."""
 
@@ -149,6 +183,12 @@ def write_temporary_text(path: Path, text: str, *, suffix: str = ".tmp") -> Path
         break
     try:
         with handle:
+            try:
+                previous_mode = path.stat(follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                previous_mode = None
+            if previous_mode is not None and stat.S_ISREG(previous_mode):
+                os.chmod(temporary, stat.S_IMODE(previous_mode))
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())

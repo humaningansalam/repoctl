@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import re
+import string
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,6 +26,32 @@ def _record_comment_source(state: StateInline, silent: bool) -> bool:
 
 _MARKDOWN = MarkdownIt("commonmark")
 _MARKDOWN.inline.ruler.at("html_inline", _record_comment_source)
+
+
+def serialize_plain_text(text: str) -> str:
+    """Represent plain text without introducing Markdown structure."""
+    # Every ASCII punctuation character is backslash-escapable in CommonMark.
+    return "".join("\\" + character if character in string.punctuation else character for character in text)
+
+
+def inline_plain_text(source: str) -> str:
+    """Read the displayed text of an authored inline label; keep its source separately."""
+    def contents(tokens: list[Token]) -> str:
+        return "".join(
+            contents(token.children) if token.children is not None
+            else token.content if token.type in {"text", "code_inline"}
+            else "\n" if token.type in {"softbreak", "hardbreak"}
+            else ""
+            for token in tokens
+        )
+
+    return contents(_MARKDOWN.parseInline(source)[0].children or [])
+
+
+def source_lines(text: str) -> list[str]:
+    """Split only physical source lines, retaining each line ending."""
+    offsets = _source_line_offsets(text)
+    return [text[start:end] for start, end in zip(offsets, offsets[1:])]
 
 
 def _heading_label(inline: Token) -> str:
@@ -76,7 +103,7 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
         return {}, text
     start, end = bounds
     data: dict[str, Any] = {}
-    for line in text[start:end].splitlines()[:-1]:
+    for line in source_lines(text[start:end])[:-1]:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         key, separator, value = line.partition(":")
@@ -100,12 +127,12 @@ def replace_frontmatter_line(text: str, key: str, value: str | None) -> str:
         return f"---{newline}{key}: {value}{newline}---{newline}{text}"
     start, end = bounds
     offset = start
-    lines = text[start:end].splitlines(keepends=True)
+    lines = source_lines(text[start:end])
     for line in lines[:-1]:
         if line.partition(":")[0].strip() == key:
             if value is None:
                 return text[:offset] + text[offset + len(line):]
-            ending = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
+            ending = line[len(line.rstrip("\r\n")):]
             return text[:offset] + f"{key}: {value}" + ending + text[offset + len(line):]
         offset += len(line)
     if value is None:
@@ -173,17 +200,80 @@ def has_section(text: str, heading: str) -> bool:
     return True
 
 
-def append_section_entry(text: str, heading: str, entry: str) -> str:
-    newline = "\r\n" if "\r\n" in text else "\n"
-    entry = entry.replace("\r\n", "\n").replace("\n", newline).rstrip("\r\n") + newline
+def document_block_ranges(text: str) -> list[tuple[int, int]]:
+    """Return only document-level block spans, in authored order."""
+    offsets = _source_line_offsets(text)
+    return [
+        (offsets[token.map[0]], offsets[token.map[1]])
+        for token in _MARKDOWN.parse(text) if token.level == 0 and token.map is not None
+    ]
+
+
+def insert_document_block(text: str, position: int, block: str) -> tuple[str, int]:
+    """Insert a block between source ranges and return its exact start."""
+    newline_match = re.search(r"\r\n?|\n", text)
+    newline = newline_match.group() if newline_match else "\n"
+    block = re.sub(r"\r\n?|\n", lambda _match: newline, block)
+    prefix, suffix = text[:position], text[position:]
+    if prefix and not prefix.endswith(newline * 2):
+        prefix += newline if prefix.endswith(("\r", "\n")) else newline * 2
+    start = len(prefix)
+    if not block.endswith(newline):
+        block += newline
+    if suffix and not block.endswith(newline * 2):
+        block += newline
+    return prefix + block + suffix, start
+
+
+def record_section_entry(text: str, heading: str, entry: str) -> str:
+    """Record a document-level entry without appending inside an authored block."""
+    newline_match = re.search(r"\r\n?|\n", text)
+    newline = newline_match.group() if newline_match else "\n"
+    entry = re.sub(r"\r\n?|\n", lambda _match: newline, entry).strip("\r\n")
     try:
         section = find_section(text, heading)
     except RepoctlError as exc:
         if exc.code != "missing_section":
             raise
-        separator = "" if text.endswith(newline * 2) else newline if text.endswith(newline) else newline * 2
-        return text + separator + f"## {heading}{newline}{newline}" + entry
-    prefix, suffix = text[:section.end], text[section.end:]
-    if not prefix.endswith(newline):
-        prefix += newline
-    return prefix + entry + (newline if suffix else "") + suffix
+        section = None
+    if section is not None and not entry:
+        return text
+    heading_text = f"## {heading}{newline}{newline}" if section is None else ""
+    block = heading_text + entry
+
+    def record_at(position: int) -> str | None:
+        updated, start = insert_document_block(text, position, block)
+        try:
+            recorded = find_section(updated, heading)
+        except RepoctlError as exc:
+            if exc.code == "missing_section":
+                return None
+            raise
+        if section is None and recorded.start != start:
+            return None
+        if entry:
+            entry_start = start + len(heading_text)
+            offsets = _source_line_offsets(updated)
+            if not any(
+                token.type == "paragraph_open" and token.level == 0 and token.map is not None
+                and offsets[token.map[0]] == entry_start
+                for token in _MARKDOWN.parse(updated)
+            ):
+                return None
+        return updated
+
+    appended = record_at(section.end if section is not None else len(text))
+    if appended is not None:
+        return appended
+    blocks = document_block_ranges(text)
+    if section is not None:
+        candidates = [start for start, _end in blocks if section.body_start <= start < section.end]
+        position = candidates[-1] if candidates else section.body_start
+    else:
+        terminal_start = blocks[-1][0] if blocks else 0
+        owners = [candidate for candidate in section_ranges(text) if candidate.start <= terminal_start < candidate.end]
+        position = owners[-1].start if owners else 0
+    recorded = record_at(position)
+    if recorded is None:
+        raise RepoctlError("Could not record the document section entry", code="section_entry_failed")
+    return recorded
