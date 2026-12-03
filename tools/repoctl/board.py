@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from .io import RepoctlError
-from .markdown import find_section
+from .markdown import find_section, list_item_ranges
 
 
 @dataclass(frozen=True)
@@ -28,39 +28,15 @@ def _backlog_id(raw: str) -> str:
 def read_backlog_items(board_text: str) -> list[BacklogItem]:
     section = find_section(board_text, "Backlog")
     items: list[BacklogItem] = []
-    current_start: int | None = None
-    current_end: int | None = None
-    current_line_start = 0
-    offset = section.body_start
-    line_no = board_text.count("\n", 0, section.body_start) + 1
-
-    def flush() -> None:
-        if current_start is None or current_end is None:
-            return
-        block = board_text[current_start:current_end]
-        raw = block.rstrip("\n")
-        if not raw:
-            return
-        first = raw.splitlines()[0].strip()
-        title = first[2:].strip() if first.startswith("- ") else first
-        line_end = current_line_start + len(raw.splitlines()) - 1
-        items.append(BacklogItem(_backlog_id(raw), title, raw, current_line_start, line_end, current_start, current_end))
-
-    for line in board_text[section.body_start : section.end].splitlines(keepends=True):
-        if line.startswith("- ") and line.strip():
-            flush()
-            current_start = offset
-            current_end = offset + len(line)
-            current_line_start = line_no
-        elif current_start is not None and (line.startswith((" ", "\t")) or not line.strip()):
-            current_end = offset + len(line)
-        elif current_start is not None:
-            flush()
-            current_start = None
-            current_end = None
-        offset += len(line)
-        line_no += 1
-    flush()
+    for start, end in list_item_ranges(board_text):
+        if not (section.body_start <= start < section.end) or not board_text.startswith("- ", start):
+            continue
+        end = min(end, section.end)
+        raw = board_text[start:end].rstrip("\n")
+        title = raw.splitlines()[0][2:].strip()
+        line_start = board_text.count("\n", 0, start) + 1
+        line_end = line_start + len(raw.splitlines()) - 1
+        items.append(BacklogItem(_backlog_id(raw), title, raw, line_start, line_end, start, end))
     return items
 
 

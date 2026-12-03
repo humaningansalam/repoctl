@@ -122,3 +122,66 @@ def test_backlog_duplicate_raw_blocks_cannot_be_removed_by_ambiguous_id(tmp_path
     assert main(["backlog", "remove", backlog_id, "--json"]) == 2
     error = json.loads(capsys.readouterr().out)
     assert error["problems"][0]["code"] == "duplicate_backlog_id"
+
+
+def test_backlog_markdown_body_roundtrip_preserves_board_sections(tmp_path: Path, monkeypatch, capsys) -> None:
+    write_workspace(tmp_path)
+    board = tmp_path / "docs/BOARD.md"
+    original = (
+        "# Board\n\n## Board\n\nKeep the active work here.\n\n"
+        "## Backlog\n\n- Existing item\n  Keep its notes.\n\n"
+        "## Notes\n\nKeep the other section.\n"
+    )
+    board.write_text(original, encoding="utf-8")
+    body = tmp_path / "body.md"
+    body.write_text(
+        "Motivation.\n\n## Details\n\n- First step\n  - Nested step\n\n"
+        "## Backlog\n\nThis heading belongs to the item.\n",
+        encoding="utf-8",
+    )
+    expected = (
+        "- Cache expiry\n  Motivation.\n\n  ## Details\n\n"
+        "  - First step\n    - Nested step\n\n  ## Backlog\n\n"
+        "  This heading belongs to the item."
+    )
+    monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
+
+    assert main(["backlog", "add", "Cache expiry", "--body-file", str(body), "--json"]) == 0
+    added = json.loads(capsys.readouterr().out)["data"]["item"]
+    assert added["raw"] == expected
+
+    assert main(["backlog", "show", added["id"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["item"] == added
+
+    assert main(["backlog", "remove", added["id"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["item"] == added
+    assert board.read_text(encoding="utf-8") == original
+
+
+def test_backlog_reads_existing_nested_headings_without_changing_neighbors(tmp_path: Path, monkeypatch, capsys) -> None:
+    write_workspace(tmp_path)
+    board = tmp_path / "docs/BOARD.md"
+    before = (
+        "# Board\n\n```markdown\n- Example list\n  ```\n\n"
+        "## Backlog\n\n- First item\n  Keep first notes.\n\n"
+    )
+    selected = (
+        "- Selected item\nlazy paragraph continuation\n  Existing description.\n\n"
+        "  ## Details\n\n  - Child item\n    - Grandchild\n\n"
+        "  ## Backlog\n\n  Still part of the selected item.\n"
+    )
+    after = "\n- Last item\n  Keep last notes.\n\n## Notes\n\nKeep this section.\n"
+    board.write_text(before + selected + after, encoding="utf-8")
+    monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
+
+    assert main(["backlog", "list", "--json"]) == 0
+    items = json.loads(capsys.readouterr().out)["data"]["items"]
+    assert [item["title"] for item in items] == ["First item", "Selected item", "Last item"]
+    assert items[1]["raw"] == selected.rstrip("\n")
+
+    assert main(["backlog", "show", items[1]["id"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["item"] == items[1]
+
+    assert main(["backlog", "remove", items[1]["id"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["item"] == items[1]
+    assert board.read_text(encoding="utf-8") == before + after.lstrip("\n")

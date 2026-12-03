@@ -388,7 +388,7 @@ def project_workflow_completeness(
         status = "not_found"
     warnings: list[str] = []
     if skipped_sources:
-        warnings.append("Some source paths could not be inspected; see completeness.skipped_sources")
+        warnings.append("Some sources could not be fully analyzed; see completeness.skipped_sources")
     if freshness_status != "current":
         warnings.append("Graph inputs have changed; stale relationships are excluded")
     if route and len({entry["path"] for entry in implementations}) > 1:
@@ -481,6 +481,16 @@ def query_graph_workflow(
     source_cache: dict[str, str] = {}
     tree_cache: dict[str, ast.AST | None] = {}
     skipped_sources: dict[str, str] = {}
+    if symbol:
+        coverage = snapshot.completeness.get("provider_coverage", {}).get("symbols", {})
+        selected_paths = set(seed_files)
+        for field, reason in (
+            ("unsupported_paths", "symbol_analysis_unsupported"),
+            ("failed_paths", "symbol_analysis_failed"),
+        ):
+            for path in coverage.get(field, []):
+                if path in selected_paths:
+                    skipped_sources[path] = reason
     read_bytes = 0
     files_read = 0
 

@@ -27,7 +27,7 @@ A resolved edge has supporting syntax or analyzer evidence. Unresolved and ambig
 
 Graph queries report snapshot freshness. A stale snapshot still describes the earlier inputs; refresh it explicitly to analyze current source. Read failures are reported as unavailable inputs and never converted into a content hash.
 
-Workflow results report files and bytes actually read. Unreadable, malformed, or concurrently changed sources appear in `completeness.skipped_sources` with their reasons. Partial analysis cannot establish that a requested implementation is absent.
+Workflow results report files and bytes actually read. Unreadable, malformed, or concurrently changed sources appear in `completeness.skipped_sources` with their reasons. Symbol queries include the selected files' failed or unsupported provider analysis in this coverage. Partial analysis cannot establish that a requested implementation is absent.
 
 Saved Knowledge may declare applicability to a path and may cite source files. These are different relationships: `KNOWLEDGE_APPLIES_TO` uses authored applicability paths; `KNOWLEDGE_SOURCED_FROM` records citations and their recorded hashes. Citing a file does not declare applicability or turn a work record into Knowledge.
 
