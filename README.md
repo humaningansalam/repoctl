@@ -21,22 +21,26 @@ Dart analysis uses a Dart SDK on `PATH` and the locked dependencies in `tools/re
 
 Graph builds then resolve that locked helper package offline. Dependency preparation failures and helper compilation failures are reported separately.
 
-Commands discover the workspace by walking upward from the current directory to the nearest `docs/tasks/`, `docs/repoctl.json` or Git boundary. Select a directory explicitly with `--workspace-root` or `REPOCTL_WORKSPACE_ROOT`. For example, from a workspace beside the repoctl checkout:
+## Use from a workspace
+
+Call this checkout's executable directly from the project workspace. For a workspace beside the repoctl checkout:
 
 ```sh
 ../repoctl/scripts/repoctl --workspace-root . task list --json
 ```
 
-An adopter's `scripts/repoctl` wrapper can resolve its workspace from its own location and call this Git checkout through a relative path. Updating the checkout updates the runtime used by those wrappers.
+The Task examples below use this sibling layout and run from the workspace root. Adjust the relative path for another layout. Updating the repoctl checkout updates the shared runtime.
+
+Without an explicit selection, commands walk upward from the current directory to the nearest `docs/tasks/`, `docs/repoctl.json` or Git boundary. When running from a nested product checkout, select the owning workspace with `--workspace-root` or `REPOCTL_WORKSPACE_ROOT`; its path is relative to the current directory.
 
 ## Task documents
 
 Each Task is an editable Markdown file under `docs/tasks/`. Frontmatter contains its ID, title and status. The body holds the intended outcome, current findings, decisions, next action and eventual result.
 
 ```sh
-./scripts/repoctl task create "Change title" --start --json
-./scripts/repoctl task show T-... --json
-./scripts/repoctl task finish T-... --json
+../repoctl/scripts/repoctl --workspace-root . task create "Change title" --start --json
+../repoctl/scripts/repoctl --workspace-root . task show T-... --json
+../repoctl/scripts/repoctl --workspace-root . task finish T-... --json
 ```
 
 Creation supplies metadata and a title. Add `--body-file <PATH>` to use an existing UTF-8 Markdown body, then edit the document directly as the work changes.
