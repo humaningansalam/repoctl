@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from hashlib import sha256
 
@@ -32,10 +33,10 @@ def read_backlog_items(board_text: str) -> list[BacklogItem]:
         if not (section.body_start <= start < section.end) or not board_text.startswith("- ", start):
             continue
         end = min(end, section.end)
-        raw = board_text[start:end].rstrip("\n")
-        title = raw.splitlines()[0][2:].strip()
-        line_start = board_text.count("\n", 0, start) + 1
-        line_end = line_start + len(raw.splitlines()) - 1
+        raw = board_text[start:end].rstrip("\r\n")
+        title = re.split(r"\r\n?|\n", raw, maxsplit=1)[0][2:].strip()
+        line_start = len(re.findall(r"\r\n?|\n", board_text[:start])) + 1
+        line_end = line_start + len(re.findall(r"\r\n?|\n", raw))
         items.append(BacklogItem(_backlog_id(raw), title, raw, line_start, line_end, start, end))
     return items
 
@@ -54,16 +55,19 @@ def append_backlog_item(board_text: str, title: str, body: str = "") -> str:
         raise RepoctlError("Backlog title must be a nonempty single line", code="invalid_title")
     section = find_section(board_text, "Backlog")
     raw = f"- {title.strip()}"
-    body = body.strip("\n")
+    body = body.strip("\r\n")
     if body:
-        raw += "\n" + "\n".join(f"  {line}" if line else "" for line in body.splitlines())
-    insert = raw + "\n"
+        lines = re.split(r"\r\n?|\n", body)
+        raw += "\n" + "\n".join(f"  {line}" if line else "" for line in lines)
+    newline_match = re.search(r"\r\n?|\n", board_text)
+    newline = newline_match.group() if newline_match else "\n"
+    insert = raw.replace("\n", newline) + newline
     prefix = board_text[: section.end]
     suffix = board_text[section.end :]
-    if prefix and not prefix.endswith("\n"):
-        prefix += "\n"
-    if prefix[section.body_start :] and not prefix.endswith("\n\n"):
-        insert = "\n" + insert
+    if prefix and not prefix.endswith(("\r", "\n")):
+        prefix += newline
+    if prefix[section.body_start :] and not prefix.endswith(newline * 2):
+        insert = newline + insert
     return prefix + insert + suffix
 
 

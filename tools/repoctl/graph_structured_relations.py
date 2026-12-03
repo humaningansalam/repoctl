@@ -15,7 +15,7 @@ from .graph_semantic_model import RpcInvocationFact, RpcInvocationStatus, RpcPar
 from .io import Problem
 
 
-STRUCTURED_RELATION_INPUT_VERSION = 8
+STRUCTURED_RELATION_INPUT_VERSION = 9
 STRUCTURED_EDGE_KIND = "USES_FILE"
 class StructuredRelationType(StrEnum):
     DOCKER_COPY_SOURCE = "docker_copy_source"
@@ -592,13 +592,15 @@ def build_structured_file_relations(
 
     sql_paths = {path for path in supported_paths if _structured_file_kind(path) == "sql"}
     failed_sql_paths = sql_paths & failed_paths
+    active_functions = _active_function_inventory(sql_lifecycle)
     for source, target, evidence in _resolve_sql_relations(
-        sql_definitions, sql_references, failed_sql_paths=failed_sql_paths
+        sql_definitions, sql_references,
+        active_functions=active_functions, failed_sql_paths=failed_sql_paths
     ):
         add_relation(source, target, evidence)
 
     rpc_resolutions = _resolve_dart_rpc_invocations(
-        sql_lifecycle,
+        active_functions,
         dart_rpc_invocations,
         source_complete_paths=declared_dart_analyzed,
         sql_lifecycle_complete=not failed_sql_paths,
@@ -2743,13 +2745,12 @@ def _rpc_params_compatible(fact: RpcInvocationFact, routine: _ActiveRoutine) -> 
 
 
 def _resolve_dart_rpc_invocations(
-    lifecycle: list[_SqlFact],
+    inventory: _ActiveRoutineInventory,
     facts: tuple[RpcInvocationFact, ...],
     *,
     source_complete_paths: set[str],
     sql_lifecycle_complete: bool,
 ) -> tuple[RpcResolution, ...]:
-    inventory = _active_function_inventory(lifecycle)
     resolutions: list[RpcResolution] = []
     for fact in facts:
         if fact.path not in source_complete_paths:
@@ -2908,6 +2909,7 @@ def _resolve_sql_relations(
     definitions: list[_SqlFact],
     references: list[_SqlFact],
     *,
+    active_functions: _ActiveRoutineInventory,
     failed_sql_paths: set[str],
 ) -> Iterable[tuple[str, str, StructuredRelationEvidence]]:
     groups: dict[tuple[object, ...], list[_SqlFact]] = {}
@@ -2929,37 +2931,48 @@ def _resolve_sql_relations(
             or any(path < reference.path for path in failed_sql_paths)
         ):
             continue
-        identity_keys: set[tuple[str, ...]]
-        if len(reference.identity.parts) > 1:
-            identity_keys = {reference.identity.key}
-            confidence = "high"
-        else:
-            identity_keys = names.get((reference.object_kind, reference.identity.short_key), set())
-            confidence = "medium"
-        if len(identity_keys) != 1:
-            continue
-        identity_key = next(iter(identity_keys))
-        compatible: list[list[_SqlFact]] = []
-        for (kind, name_key, signature_key), values in groups.items():
-            if kind != reference.object_kind or name_key != identity_key:
+        confidence = "high" if len(reference.identity.parts) > 1 else "medium"
+        owners: list[_SqlFact]
+        if reference.operation == _SqlOperation.CLIENT_RPC:
+            if reference.identity.short_key in active_functions.incomplete_names:
                 continue
-            if reference.object_kind == _SqlObjectKind.ROUTINE and reference.argument_count is not None:
-                if len(signature_key) != reference.argument_count:
+            owners = [
+                routine.fact
+                for routine in active_functions.routines
+                if (
+                    routine.identity_key == reference.identity.key
+                    if len(reference.identity.parts) > 1
+                    else routine.identity_key[-1] == reference.identity.short_key
+                )
+            ]
+        else:
+            identity_keys = (
+                {reference.identity.key}
+                if len(reference.identity.parts) > 1
+                else names.get((reference.object_kind, reference.identity.short_key), set())
+            )
+            if len(identity_keys) != 1:
+                continue
+            identity_key = next(iter(identity_keys))
+            compatible: list[list[_SqlFact]] = []
+            for (kind, name_key, signature_key), values in groups.items():
+                if kind != reference.object_kind or name_key != identity_key:
                     continue
-            compatible.append(values)
-        owners: list[_SqlFact] = []
-        for values in compatible:
-            active: list[_SqlFact] = []
-            for definition in values:
-                if definition.path == reference.path:
-                    continue
-                if reference.operation != _SqlOperation.CLIENT_RPC and definition.path > reference.path:
-                    continue
-                if definition.replace:
-                    active = [definition]
-                else:
-                    active.append(definition)
-            owners.extend(active)
+                if reference.object_kind == _SqlObjectKind.ROUTINE and reference.argument_count is not None:
+                    if len(signature_key) != reference.argument_count:
+                        continue
+                compatible.append(values)
+            owners = []
+            for values in compatible:
+                active: list[_SqlFact] = []
+                for definition in values:
+                    if definition.path == reference.path or definition.path > reference.path:
+                        continue
+                    if definition.replace:
+                        active = [definition]
+                    else:
+                        active.append(definition)
+                owners.extend(active)
         if len(owners) != 1:
             continue
         owner = owners[0]

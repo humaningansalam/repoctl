@@ -225,10 +225,10 @@ def cmd_task_transition(args: argparse.Namespace) -> int:
 
 def _board_text(root: Path) -> str:
     path = root / "docs/BOARD.md"
-    from .markdown import has_section
-    text = path.read_text(encoding="utf-8") if path.exists() else "# Board\n"
+    from .markdown import append_section_entry, has_section
+    text = path.read_bytes().decode("utf-8") if path.exists() else "# Board\n"
     if not has_section(text, "Backlog"):
-        text = text.rstrip() + "\n\n## Backlog\n"
+        text = append_section_entry(text, "Backlog", "")
     return text
 
 

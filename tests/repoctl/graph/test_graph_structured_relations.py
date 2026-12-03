@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from urllib.parse import unquote
 
+import pytest
+
 from tests.repoctl.graph.test_graph_build import _materialize
 from tools.repoctl.cli import main
 from tests.repoctl.repository.test_repositories import init_repo
@@ -368,6 +370,105 @@ def test_sql_parse_failure_does_not_make_ambiguous_ownership_unique(tmp_path: Pa
     assert coverage["status"] == "partial"
     assert coverage["failed_paths"] == ["b.sql"]
     assert {"a.sql", "aa.sql", "ab.sql", "c.sql", "common.sh", "run.sh"} <= set(coverage["analyzed_paths"])
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected_owner"),
+    [
+        (
+            {"sql/002.sql": "DROP FUNCTION public.reconcile(integer);\n"},
+            None,
+        ),
+        (
+            {"sql/001.sql": "CREATE PROCEDURE public.reconcile(id integer) LANGUAGE sql AS $$ SELECT id; $$;\n"},
+            None,
+        ),
+        (
+            {"sql/002.sql": "CREATE OR REPLACE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id + 1; $$;\n"},
+            "sql/002.sql",
+        ),
+        (
+            {"sql/002.sql": "DROP FUNCTION public.reconcile(integer);\nCREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id + 1; $$;\n"},
+            "sql/002.sql",
+        ),
+        (
+            {"sql/002.sql": (
+                "CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;\n"
+                "CREATE OR REPLACE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id + 1; $$;\n"
+            )},
+            None,
+        ),
+        (
+            {"sql/002.sql": "DROP FUNCTION IF EXISTS public.reconcile(int4);\n"},
+            None,
+        ),
+        (
+            {"sql/002.sql": "CREATE FUNCTION audit.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;\nDROP FUNCTION reconcile(integer);\n"},
+            None,
+        ),
+        (
+            {"sql/002.sql": "CREATE PROCEDURE audit.reconcile(id integer) LANGUAGE sql AS $$ SELECT id; $$;\nDROP PROCEDURE audit.reconcile(integer);\n"},
+            "sql/001.sql",
+        ),
+        (
+            {"sql/002.sql": "CREATE FUNCTION audit.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;\nDROP FUNCTION audit.reconcile(integer);\n"},
+            "sql/001.sql",
+        ),
+    ],
+    ids=[
+        "drop", "procedure", "replace", "drop_recreate", "duplicate_then_replace",
+        "unmatched_drop", "ambiguous_identity", "procedure_does_not_shadow", "dropped_schema_does_not_shadow",
+    ],
+)
+def test_client_rpc_query_uses_active_sql_functions_after_update_and_reuse(
+    tmp_path: Path, monkeypatch, capsys, changes: dict[str, str], expected_owner: str | None,
+) -> None:
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    (repo / "sql").mkdir()
+    (repo / "sql/001.sql").write_text(
+        "CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;\n",
+        encoding="utf-8",
+    )
+    (repo / "client.py").write_text(
+        "from supabase import create_client\n"
+        "client = create_client('url', 'key')\n"
+        "client.rpc('reconcile', {'id': 1})\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
+
+    def command(*args: str) -> dict:
+        assert main([*args, "--json"]) == 0
+        return json.loads(capsys.readouterr().out)["data"]
+
+    def assert_rpc_owner(expected: str | None) -> None:
+        data = command("graph", "query", "--file", "client.py")
+        assert data["freshness"]["status"] == "current"
+        coverage = data["completeness"]["provider_coverage"]["structured_relations"]
+        assert coverage["status"] == "complete"
+        assert coverage["failed_paths"] == []
+        rpc_paths = [
+            path
+            for path in data["result"]["paths"]
+            if path["edge"] == "USES_FILE"
+            and any(
+                relation["relation"] == "sql_rpc_dependency"
+                for relation in path["source"]["facts"]["relations"]
+            )
+        ]
+        assert [path["to"]["path"] for path in rpc_paths] == ([expected] if expected else [])
+        assert all(path["source"]["assertion"] == "resolved" for path in rpc_paths)
+
+    command("graph", "build")
+    assert_rpc_owner("sql/001.sql")
+    for path, source in changes.items():
+        (repo / path).write_text(source, encoding="utf-8")
+    assert command("graph", "build")["materialization"]["status"] == "updated"
+    assert_rpc_owner(expected_owner)
+    assert command("graph", "build")["materialization"]["status"] == "reused"
+    assert_rpc_owner(expected_owner)
 
 
 def test_structured_yaml_relations_require_schema_locations_and_working_directory(tmp_path: Path) -> None:
