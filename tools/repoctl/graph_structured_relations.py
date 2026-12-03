@@ -15,7 +15,7 @@ from .graph_semantic_model import RpcInvocationFact, RpcInvocationStatus, RpcPar
 from .io import Problem
 
 
-STRUCTURED_RELATION_INPUT_VERSION = 9
+STRUCTURED_RELATION_INPUT_VERSION = 10
 STRUCTURED_EDGE_KIND = "USES_FILE"
 class StructuredRelationType(StrEnum):
     DOCKER_COPY_SOURCE = "docker_copy_source"
@@ -190,6 +190,18 @@ class _SqlRoutineKind(StrEnum):
     PROCEDURE = "procedure"
 
 
+class _SqlScope(StrEnum):
+    SCRIPT = "script"
+    ROUTINE_BODY = "routine_body"
+    EXECUTED_BLOCK = "executed_block"
+
+
+@dataclass
+class _SqlTypeContext:
+    catalog_first: bool = True
+    local_catalog_first: bool | None = None
+
+
 class _SqlOperation(StrEnum):
     CREATE = "create"
     REPLACE = "replace"
@@ -233,9 +245,16 @@ class _SqlIdentifier:
 
 
 @dataclass(frozen=True, order=True)
+class _SqlTypeIdentity:
+    parts: tuple[str, ...]
+    array: bool = False
+
+
+@dataclass(frozen=True, order=True)
 class _SqlRoutineParameter:
     name: str
     type_name: str
+    type_identity: _SqlTypeIdentity | None = None
     mode: str = "in"
     has_default: bool = False
 
@@ -255,6 +274,13 @@ class _SqlRoutineSignature:
     @property
     def parameter_types(self) -> tuple[str, ...]:
         return tuple(parameter.type_name for parameter in self.input_parameters)
+
+    @property
+    def identity_key(self) -> tuple[_SqlTypeIdentity, ...] | None:
+        identities = tuple(parameter.type_identity for parameter in self.input_parameters)
+        if any(identity is None for identity in identities):
+            return None
+        return tuple(identity for identity in identities if identity is not None)
 
     @property
     def parameter_names(self) -> tuple[str, ...]:
@@ -277,6 +303,8 @@ class _SqlFact:
     routine_kind: _SqlRoutineKind | None = None
     routine_signature: _SqlRoutineSignature | None = None
     argument_count: int | None = None
+    if_exists: bool = False
+    lifecycle_certain: bool = True
 
 
 class RpcResolutionOutcome(StrEnum):
@@ -341,6 +369,7 @@ class _TokenKind(StrEnum):
     IDENTIFIER = "identifier"
     STRING = "string"
     SYMBOL = "symbol"
+    NUMBER = "number"
 
 
 @dataclass(frozen=True)
@@ -432,6 +461,7 @@ def build_structured_file_relations(
     sql_definitions: list[_SqlFact] = []
     sql_references: list[_SqlFact] = []
     sql_lifecycle: list[_SqlFact] = []
+    sql_type_context = _SqlTypeContext()
     docker_sources: dict[str, tuple[_DockerSource, ...]] = {}
     docker_contexts: dict[str, set[str]] = {}
     texts: dict[str, str] = {}
@@ -496,7 +526,7 @@ def build_structured_file_relations(
             if value is not None:
                 add_file_facts(path, value)
         elif kind == "sql":
-            value = accept(path, _sql_facts(text, path=path))
+            value = accept(path, _sql_facts(text, path=path, _type_context=sql_type_context))
             if value is not None:
                 definitions, references, lifecycle = value
                 sql_definitions.extend(definitions)
@@ -1453,20 +1483,47 @@ def _option_value(tokens: list[str], *names: str) -> str:
     return ""
 
 
-def _sql_facts(text: str, *, path: str) -> _ParseResult[tuple[list[_SqlFact], list[_SqlFact], list[_SqlFact]]]:
-    token_result = _sql_tokens(text)
+def _sql_facts(
+    text: str,
+    *,
+    path: str,
+    _scope: _SqlScope = _SqlScope.SCRIPT,
+    _line_offset: int = 0,
+    _type_context: _SqlTypeContext | None = None,
+) -> _ParseResult[tuple[list[_SqlFact], list[_SqlFact], list[_SqlFact]]]:
+    type_context = _type_context if _type_context is not None else _SqlTypeContext()
+    token_result = _sql_tokens(text, line_offset=_line_offset)
     if token_result.status == _ParseStatus.FAILED:
         return token_result
     definitions: list[_SqlFact] = []
     references: list[_SqlFact] = []
     lifecycle: list[_SqlFact] = []
     for statement in _sql_statements(list(token_result.value or ())):
+        if _scope != _SqlScope.ROUTINE_BODY:
+            _sql_observe_type_context(statement, type_context, certain=_scope == _SqlScope.SCRIPT)
+        if statement and _sql_keyword(statement[0], "do"):
+            body = _sql_body_string(statement, anonymous=True)
+            if body is not None:
+                nested = _sql_facts(
+                    body.value, path=path, _line_offset=body.line - 1,
+                    _type_context=type_context,
+                    _scope=_SqlScope.ROUTINE_BODY if _scope == _SqlScope.ROUTINE_BODY else _SqlScope.EXECUTED_BLOCK,
+                )
+                if nested.status == _ParseStatus.FAILED:
+                    return nested
+                if nested.value is not None:
+                    references.extend(nested.value[1])
+                    lifecycle.extend(nested.value[2])
         ctes = _sql_cte_names(statement)
         index = 0
         while index < len(statement):
             token = statement[index]
             value = token.value
-            if value == "create":
+            if token.kind != _TokenKind.IDENTIFIER or token.quoted:
+                index += 1
+                continue
+            lifecycle_position = index == 0 or _scope == _SqlScope.EXECUTED_BLOCK
+            if value == "create" and lifecycle_position:
                 cursor = index + 1
                 replace = False
                 if _token_values(statement, cursor, 2) == ("or", "replace"):
@@ -1484,7 +1541,7 @@ def _sql_facts(text: str, *, path: str) -> _ParseResult[tuple[list[_SqlFact], li
                     identity, cursor = _sql_identifier(statement, cursor)
                     signature = None
                     if identity is not None and object_kind == _SqlObjectKind.ROUTINE:
-                        signature, cursor = _sql_routine_signature(statement, cursor)
+                        signature, cursor = _sql_routine_signature(statement, cursor, catalog_first=type_context.catalog_first)
                     if identity is not None:
                         definition = _SqlFact(
                             path,
@@ -1496,11 +1553,24 @@ def _sql_facts(text: str, *, path: str) -> _ParseResult[tuple[list[_SqlFact], li
                             replace=replace,
                             routine_kind=routine_kind,
                             routine_signature=signature,
+                            lifecycle_certain=_scope == _SqlScope.SCRIPT,
                         )
-                        definitions.append(definition)
+                        if _scope == _SqlScope.SCRIPT:
+                            definitions.append(definition)
                         if object_kind == _SqlObjectKind.ROUTINE:
-                            lifecycle.append(definition)
-                        if replace:
+                            if _scope != _SqlScope.ROUTINE_BODY:
+                                lifecycle.append(definition)
+                            body = _sql_body_string(statement[cursor:])
+                            if body is not None:
+                                nested = _sql_facts(
+                                    body.value, path=path, _scope=_SqlScope.ROUTINE_BODY,
+                                    _line_offset=body.line - 1, _type_context=type_context,
+                                )
+                                if nested.status == _ParseStatus.FAILED:
+                                    return nested
+                                if nested.value is not None:
+                                    references.extend(nested.value[1])
+                        if replace and _scope == _SqlScope.SCRIPT:
                             references.append(
                                 _SqlFact(
                                     path,
@@ -1513,27 +1583,31 @@ def _sql_facts(text: str, *, path: str) -> _ParseResult[tuple[list[_SqlFact], li
                                     argument_count=signature.arity if signature is not None else None,
                                 )
                             )
-            elif value == "drop" and index + 1 < len(statement) and statement[index + 1].value in {"function", "procedure"}:
+            elif value == "drop" and lifecycle_position and index + 1 < len(statement) and statement[index + 1].value in {"function", "procedure"}:
                 routine_kind = _SqlRoutineKind(statement[index + 1].value)
                 cursor = index + 2
-                if _token_values(statement, cursor, 2) == ("if", "exists"):
+                if_exists = _token_values(statement, cursor, 2) == ("if", "exists")
+                if if_exists:
                     cursor += 2
                 while cursor < len(statement):
                     identity, cursor = _sql_identifier(statement, cursor)
                     if identity is None:
                         break
-                    signature, cursor = _sql_routine_signature(statement, cursor)
-                    lifecycle.append(
-                        _SqlFact(
-                            path,
-                            token.line,
-                            _SqlObjectKind.ROUTINE,
-                            identity,
-                            _SqlOperation.DROP,
-                            routine_kind=routine_kind,
-                            routine_signature=signature,
+                    signature, cursor = _sql_routine_signature(statement, cursor, catalog_first=type_context.catalog_first)
+                    if _scope != _SqlScope.ROUTINE_BODY:
+                        lifecycle.append(
+                            _SqlFact(
+                                path,
+                                token.line,
+                                _SqlObjectKind.ROUTINE,
+                                identity,
+                                _SqlOperation.DROP,
+                                routine_kind=routine_kind,
+                                routine_signature=signature,
+                                if_exists=if_exists,
+                                lifecycle_certain=_scope == _SqlScope.SCRIPT,
+                            )
                         )
-                    )
                     if cursor >= len(statement) or statement[cursor].value != ",":
                         break
                     cursor += 1
@@ -1609,6 +1683,102 @@ def _sql_facts(text: str, *, path: str) -> _ParseResult[tuple[list[_SqlFact], li
     return _parsed((definitions, references, lifecycle))
 
 
+def _sql_keyword(token: _Token, value: str) -> bool:
+    return token.kind == _TokenKind.IDENTIFIER and not token.quoted and token.value == value
+
+
+def _sql_observe_type_context(
+    tokens: list[_Token], context: _SqlTypeContext, *, certain: bool,
+) -> None:
+    if not tokens:
+        return
+    if certain and any(_sql_keyword(tokens[0], value) for value in {"commit", "end"}):
+        if context.local_catalog_first is not None:
+            context.catalog_first = context.local_catalog_first
+            context.local_catalog_first = None
+        return
+    if _sql_keyword(tokens[0], "reset") and len(tokens) > 1 and tokens[1].value in {"search_path", "all"}:
+        context.catalog_first = False
+        context.local_catalog_first = None
+        return
+    if _sql_keyword(tokens[0], "rollback"):
+        # Source files do not identify the session's pre-transaction settings.
+        context.catalog_first = False
+        context.local_catalog_first = None
+        return
+    if not certain:
+        for index, token in enumerate(tokens):
+            if _sql_keyword(token, "set"):
+                cursor = index + 1
+                if cursor < len(tokens) and tokens[cursor].value in {"local", "session"}:
+                    cursor += 1
+                if cursor < len(tokens) and tokens[cursor].value == "search_path":
+                    context.catalog_first = False
+                    context.local_catalog_first = None
+                    return
+    for index, token in enumerate(tokens[:-2]):
+        if (not certain or _sql_keyword(tokens[0], "select")) and _sql_keyword(token, "set_config") and tokens[index + 1].value == "(" and tokens[index + 2].kind == _TokenKind.STRING and tokens[index + 2].value == "search_path":
+            context.catalog_first = False
+            context.local_catalog_first = None
+            return
+    if not _sql_keyword(tokens[0], "set"):
+        return
+    cursor = 1
+    local = cursor < len(tokens) and _sql_keyword(tokens[cursor], "local")
+    if cursor < len(tokens) and any(_sql_keyword(tokens[cursor], modifier) for modifier in {"local", "session"}):
+        cursor += 1
+    if cursor >= len(tokens) or tokens[cursor].value != "search_path":
+        return
+    cursor += 1
+    previous_catalog_first = context.catalog_first
+    if local:
+        if context.local_catalog_first is None:
+            context.local_catalog_first = previous_catalog_first
+    else:
+        context.local_catalog_first = None
+    context.catalog_first = False
+    if not certain or cursor >= len(tokens) or tokens[cursor].value not in {"=", "to"}:
+        return
+    values = tokens[cursor + 1 :]
+    if len(values) == 1 and values[0].kind == _TokenKind.STRING:
+        parsed = _sql_tokens(values[0].value)
+        if parsed.status == _ParseStatus.FAILED:
+            return
+        values = list(parsed.value or ())
+    schemas: list[str] = []
+    for item in _split_top_level(values, ","):
+        if len(item) != 1 or item[0].kind not in {_TokenKind.IDENTIFIER, _TokenKind.STRING} or _sql_keyword(item[0], "default"):
+            return
+        schemas.append(item[0].value)
+    if schemas:
+        catalog_first = "pg_catalog" not in schemas or schemas[0] == "pg_catalog"
+        # LOCAL can be ignored when no transaction is open outside this source.
+        context.catalog_first = catalog_first and (previous_catalog_first if local else True)
+
+
+def _sql_body_string(tokens: list[_Token], *, anonymous: bool = False) -> _Token | None:
+    language = "plpgsql" if anonymous else ""
+    body: _Token | None = None
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token.kind == _TokenKind.SYMBOL:
+            if token.value in {"(", "["}:
+                depth += 1
+            elif token.value in {")", "]"}:
+                depth = max(0, depth - 1)
+        if depth:
+            continue
+        if _sql_keyword(token, "language") and index + 1 < len(tokens):
+            language = tokens[index + 1].value
+        elif _sql_keyword(token, "as") and index + 1 < len(tokens) and tokens[index + 1].kind == _TokenKind.STRING:
+            body = tokens[index + 1]
+        elif anonymous and token.kind == _TokenKind.STRING and not (
+            index and _sql_keyword(tokens[index - 1], "language")
+        ):
+            body = token
+    return body if language in {"sql", "plpgsql"} else None
+
+
 def _sql_tokens(text: str, *, line_offset: int = 0) -> _ParseResult[tuple[_Token, ...]]:
     tokens: list[_Token] = []
     index = 0
@@ -1632,10 +1802,11 @@ def _sql_tokens(text: str, *, line_offset: int = 0) -> _ParseResult[tuple[_Token
             index = end + 2
             continue
         if char == "'":
+            start_line = line
             value, index, line, complete = _read_quoted_value(text, index, line, quote="'")
             if not complete:
                 return _parse_failed("graph_structured_sql_parse_failed", "SQL string literal is unterminated", line)
-            tokens.append(_Token(_TokenKind.STRING, value, line))
+            tokens.append(_Token(_TokenKind.STRING, value, start_line))
             continue
         if char == '"':
             start_line = line
@@ -1652,10 +1823,7 @@ def _sql_tokens(text: str, *, line_offset: int = 0) -> _ParseResult[tuple[_Token
                 if body_end < 0:
                     return _parse_failed("graph_structured_sql_parse_failed", "SQL dollar-quoted body is unterminated", line)
                 body = text[delimiter_end + 1 : body_end]
-                nested = _sql_tokens(body, line_offset=line - 1)
-                if nested.status == _ParseStatus.FAILED:
-                    return nested
-                tokens.extend(nested.value or ())
+                tokens.append(_Token(_TokenKind.STRING, body, line))
                 line += text[index : body_end + len(delimiter)].count("\n")
                 index = body_end + len(delimiter)
                 continue
@@ -1665,7 +1833,13 @@ def _sql_tokens(text: str, *, line_offset: int = 0) -> _ParseResult[tuple[_Token
                 index += 1
             tokens.append(_Token(_TokenKind.IDENTIFIER, text[start:index].casefold(), line))
             continue
-        if char in {".", "(", ")", ";", ",", "=", "[", "]"}:
+        if char.isdigit():
+            start = index
+            while index < len(text) and text[index].isdigit():
+                index += 1
+            tokens.append(_Token(_TokenKind.NUMBER, text[start:index], line))
+            continue
+        if char in {".", "(", ")", ";", ",", "=", "[", "]", "%"}:
             tokens.append(_Token(_TokenKind.SYMBOL, char, line))
         index += 1
     return _parsed(tuple(tokens))
@@ -1693,12 +1867,20 @@ def _sql_statements(tokens: list[_Token]) -> list[list[_Token]]:
     statements: list[list[_Token]] = []
     current: list[_Token] = []
     depth = 0
-    for token in tokens:
-        if token.value in {"(", "["}:
-            depth += 1
-        elif token.value in {")", "]"}:
-            depth = max(0, depth - 1)
-        if token.value == ";" and depth == 0:
+    blocks: list[str] = []
+    for index, token in enumerate(tokens):
+        if token.kind == _TokenKind.SYMBOL:
+            if token.value in {"(", "["}:
+                depth += 1
+            elif token.value in {")", "]"}:
+                depth = max(0, depth - 1)
+        if _sql_keyword(token, "begin") and index + 1 < len(tokens) and _sql_keyword(tokens[index + 1], "atomic"):
+            blocks.append("atomic")
+        elif blocks and _sql_keyword(token, "case"):
+            blocks.append("case")
+        elif blocks and _sql_keyword(token, "end"):
+            blocks.pop()
+        if token.kind == _TokenKind.SYMBOL and token.value == ";" and depth == 0 and not blocks:
             if current:
                 statements.append(current)
             current = []
@@ -1756,52 +1938,161 @@ def _sql_identifier_part(token: _Token) -> _SqlIdentifierPart:
     return _SqlIdentifierPart(canonical, display, token.quoted)
 
 
-_SQL_TYPE_START = {
-    "bigint", "bigserial", "bit", "boolean", "bytea", "char", "character", "date", "decimal",
-    "double", "inet", "integer", "interval", "json", "jsonb", "numeric", "real", "smallint",
-    "smallserial", "text", "time", "timestamp", "uuid", "varchar", "varying", "xml",
+# SQL spellings and PostgreSQL catalog names are different namespaces:
+# INTEGER is syntax for pg_catalog.int4, while "integer" is a type name.
+_SQL_TYPE_ALIASES = {
+    ("smallint",): "int2", ("integer",): "int4", ("int",): "int4",
+    ("bigint",): "int8", ("boolean",): "bool",
+    ("decimal",): "numeric", ("numeric",): "numeric",
+    ("real",): "float4", ("double", "precision"): "float8",
+    ("character",): "bpchar", ("char",): "bpchar",
+    ("character", "varying"): "varchar", ("char", "varying"): "varchar", ("varchar",): "varchar",
+    ("bit",): "bit", ("bit", "varying"): "varbit",
+    ("time",): "time", ("time", "without", "time", "zone"): "time",
+    ("time", "with", "time", "zone"): "timetz",
+    ("timestamp",): "timestamp", ("timestamp", "without", "time", "zone"): "timestamp",
+    ("timestamp", "with", "time", "zone"): "timestamptz",
+    ("interval",): "interval",
 }
+_SQL_CATALOG_TYPES = {
+    "int2", "int4", "int8", "bool", "numeric", "float4", "float8",
+    "bpchar", "char", "varchar", "bit", "varbit", "time", "timetz",
+    "timestamp", "timestamptz", "interval", "text", "bytea", "date",
+    "json", "jsonb", "uuid", "xml", "inet", "cidr", "macaddr", "macaddr8",
+    "money", "oid", "record", "void", "trigger", "event_trigger",
+    "tsquery", "tsvector", "pg_lsn", "pg_snapshot", "txid_snapshot",
+    "box", "circle", "line", "lseg", "path", "point", "polygon",
+    "anyelement", "anyarray", "anynonarray", "anyenum", "anyrange",
+    "anymultirange", "anycompatible", "anycompatiblearray",
+    "anycompatiblenonarray", "anycompatiblerange", "anycompatiblemultirange",
+}
+_SQL_INTERVAL_FIELDS = {"year", "month", "day", "hour", "minute", "second", "to"}
 
 
-def _sql_routine_signature(tokens: list[_Token], start: int) -> tuple[_SqlRoutineSignature | None, int]:
+def _sql_type_identity(tokens: list[_Token], *, catalog_first: bool = True) -> _SqlTypeIdentity | None:
+    values: list[_Token] = []
+    modifiers: list[list[_Token]] = []
+    array = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.kind == _TokenKind.SYMBOL and token.value == "(":
+            end = _skip_balanced(tokens, index)
+            if end <= index or tokens[end - 1].value != ")":
+                return None
+            modifiers.append(tokens[index + 1 : end - 1])
+            index = end
+            continue
+        if token.kind == _TokenKind.SYMBOL and token.value == "[":
+            cursor = index + 1
+            while cursor < len(tokens) and tokens[cursor].kind == _TokenKind.NUMBER:
+                cursor += 1
+            if cursor >= len(tokens) or tokens[cursor].value != "]":
+                return None
+            array = True
+            index = cursor + 1
+            continue
+        if _sql_keyword(token, "array"):
+            array = True
+        else:
+            values.append(token)
+        index += 1
+    if not values:
+        return None
+    words = tuple(token.value for token in values)
+    if all(token.kind == _TokenKind.IDENTIFIER and not token.quoted for token in values):
+        catalog_name = _SQL_TYPE_ALIASES.get(words)
+        if words == ("float",):
+            precision = 53
+            if modifiers:
+                if len(modifiers) != 1 or len(modifiers[0]) != 1 or modifiers[0][0].kind != _TokenKind.NUMBER:
+                    return None
+                precision = int(modifiers[0][0].value)
+            if not 1 <= precision <= 53:
+                return None
+            catalog_name = "float4" if precision <= 24 else "float8"
+        elif words[0] == "interval" and all(word in _SQL_INTERVAL_FIELDS for word in words[1:]):
+            catalog_name = "interval"
+        if catalog_name is not None:
+            return _SqlTypeIdentity(("pg_catalog", catalog_name), array)
+    identity, end = _sql_identifier(values, 0)
+    if identity is None or end != len(values):
+        return None
+    parts = identity.key
+    if len(parts) == 1 and (parts[0] in _SQL_CATALOG_TYPES or (parts[0].startswith("_") and parts[0][1:] in _SQL_CATALOG_TYPES)) and not catalog_first:
+        return None
+    if len(parts) == 1 and parts[0] in _SQL_CATALOG_TYPES:
+        parts = ("pg_catalog", parts[0])
+    if (len(parts) == 1 or parts[:-1] == ("pg_catalog",)) and parts[-1].startswith("_") and parts[-1][1:] in _SQL_CATALOG_TYPES:
+        parts = ("pg_catalog", parts[-1][1:])
+        array = True
+    return _SqlTypeIdentity(parts, array)
+
+
+def _sql_type_comparison(left: _SqlTypeIdentity, right: _SqlTypeIdentity) -> bool | None:
+    if left == right:
+        return True
+    if left.array != right.array or left.parts[-1] != right.parts[-1]:
+        return False
+    if len(left.parts) > 1 and len(right.parts) > 1:
+        return False
+    # A search_path-dependent user type may refer to the qualified type.
+    return None
+
+
+def _sql_signature_comparison(
+    left: tuple[_SqlTypeIdentity, ...],
+    right: tuple[_SqlTypeIdentity, ...],
+) -> bool | None:
+    if len(left) != len(right):
+        return False
+    comparisons = tuple(_sql_type_comparison(a, b) for a, b in zip(left, right, strict=True))
+    if False in comparisons:
+        return False
+    return None if None in comparisons else True
+
+
+def _sql_routine_signature(
+    tokens: list[_Token], start: int, *, catalog_first: bool = True,
+) -> tuple[_SqlRoutineSignature | None, int]:
     if start >= len(tokens) or tokens[start].value != "(":
         return None, start
     end = _skip_balanced(tokens, start)
-    if end <= start + 1:
-        return _SqlRoutineSignature(()), end
+    if end <= start or tokens[end - 1].value != ")":
+        return None, end
     inner = tokens[start + 1 : end - 1]
     parameters = _split_top_level(inner, ",")
-    return _SqlRoutineSignature(tuple(_sql_routine_parameter(parameter) for parameter in parameters if parameter)), end
+    return _SqlRoutineSignature(tuple(_sql_routine_parameter(parameter, catalog_first=catalog_first) for parameter in parameters if parameter)), end
 
 
-def _sql_routine_parameter(tokens: list[_Token]) -> _SqlRoutineParameter:
+def _sql_routine_parameter(tokens: list[_Token], *, catalog_first: bool = True) -> _SqlRoutineParameter:
     values = list(tokens)
     mode = "in"
-    if values and values[0].value in {"in", "out", "inout", "variadic"}:
+    if values and any(_sql_keyword(values[0], value) for value in {"in", "out", "inout", "variadic"}):
         mode = values.pop(0).value
     has_default = False
     for index, token in enumerate(values):
-        if token.value in {"default", "="}:
+        if _sql_keyword(token, "default") or (token.kind == _TokenKind.SYMBOL and token.value == "="):
             values = values[:index]
             has_default = True
             break
     name = ""
-    if (
-        len(values) >= 2
-        and values[0].kind == _TokenKind.IDENTIFIER
-        and values[0].value not in _SQL_TYPE_START
-        and values[1].value != "."
-    ):
+    identity = _sql_type_identity(values, catalog_first=catalog_first)
+    if identity is None and len(values) >= 2 and values[0].kind == _TokenKind.IDENTIFIER and values[1].value != ".":
         name = values[0].value
         values = values[1:]
-    return _SqlRoutineParameter(name=name, type_name=_sql_type_text(values), mode=mode, has_default=has_default)
+        identity = _sql_type_identity(values, catalog_first=catalog_first)
+    return _SqlRoutineParameter(
+        name=name, type_name=_sql_type_text(values), type_identity=identity,
+        mode=mode, has_default=has_default,
+    )
 
 
 def _sql_type_text(tokens: list[_Token]) -> str:
     value = ""
     previous = ""
     for token in tokens:
-        current = token.value
+        current = _sql_identifier_part(token).display if token.kind == _TokenKind.IDENTIFIER else token.value
         if not value or current in {".", "]"} or previous in {".", "["}:
             value += current
         elif current == "[":
@@ -1827,9 +2118,9 @@ def _skip_balanced(tokens: list[_Token], start: int) -> int:
         return start
     depth = 0
     for cursor in range(start, len(tokens)):
-        if tokens[cursor].value == "(":
+        if tokens[cursor].kind == _TokenKind.SYMBOL and tokens[cursor].value == "(":
             depth += 1
-        elif tokens[cursor].value == ")":
+        elif tokens[cursor].kind == _TokenKind.SYMBOL and tokens[cursor].value == ")":
             depth -= 1
             if depth == 0:
                 return cursor + 1
@@ -1841,11 +2132,11 @@ def _split_top_level(tokens: list[_Token], separator: str) -> list[list[_Token]]
     current: list[_Token] = []
     depth = 0
     for token in tokens:
-        if token.value in {"(", "["}:
+        if token.kind == _TokenKind.SYMBOL and token.value in {"(", "["}:
             depth += 1
-        elif token.value in {")", "]"}:
+        elif token.kind == _TokenKind.SYMBOL and token.value in {")", "]"}:
             depth = max(0, depth - 1)
-        if token.value == separator and depth == 0:
+        if token.kind == _TokenKind.SYMBOL and token.value == separator and depth == 0:
             values.append(current)
             current = []
         else:
@@ -2689,19 +2980,26 @@ def _active_function_inventory(lifecycle: list[_SqlFact]) -> _ActiveRoutineInven
             return None
         return event.identity.key
 
-    active: dict[tuple[tuple[str, ...], tuple[str, ...]], _ActiveRoutine] = {}
+    active: dict[tuple[tuple[str, ...], tuple[_SqlTypeIdentity, ...]], _ActiveRoutine] = {}
     for event in sorted(lifecycle, key=lambda item: (item.path, item.line)):
         if event.routine_kind != _SqlRoutineKind.FUNCTION:
             continue
         identity_key = canonical_identity(event)
         signature = event.routine_signature
-        if identity_key is None or signature is None:
+        signature_key = signature.identity_key if signature is not None else None
+        if identity_key is None or signature_key is None or not event.lifecycle_certain:
             incomplete_names.add(event.identity.short_key)
             continue
-        key = (identity_key, signature.parameter_types)
+        key = (identity_key, signature_key)
+        uncertain_signature = any(
+            name == identity_key and _sql_signature_comparison(types, signature_key) is None
+            for name, types in active
+        )
+        if uncertain_signature:
+            incomplete_names.add(event.identity.short_key)
         if event.operation == _SqlOperation.DROP:
             removed = active.pop(key, None)
-            if removed is None:
+            if removed is None and (not event.if_exists or uncertain_signature):
                 incomplete_names.add(event.identity.short_key)
             continue
         if event.operation == _SqlOperation.REPLACE:
@@ -2915,7 +3213,9 @@ def _resolve_sql_relations(
     groups: dict[tuple[object, ...], list[_SqlFact]] = {}
     names: dict[tuple[_SqlObjectKind, str], set[tuple[str, ...]]] = {}
     for definition in definitions:
-        signature_key: object = definition.routine_signature.parameter_types if definition.routine_signature is not None else ()
+        signature_key = definition.routine_signature.identity_key if definition.routine_signature is not None else ()
+        if signature_key is None:
+            continue
         key = (definition.object_kind, definition.identity.key, signature_key)
         groups.setdefault(key, []).append(definition)
         names.setdefault((definition.object_kind, definition.identity.short_key), set()).add(definition.identity.key)

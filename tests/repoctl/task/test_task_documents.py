@@ -73,7 +73,8 @@ def test_lifecycle_preparation_preserves_authored_body(tmp_path: Path) -> None:
     assert parse_frontmatter(done.text)[0]["completed_at"]
     noted = prepare_task_finish(tmp_path, task_id, summary="Retries now return the stored result.")
     assert authored in noted.text
-    assert "Retries now return the stored result." in noted.text
+    from markdown_it import MarkdownIt
+    assert "Retries now return the stored result." in MarkdownIt("commonmark").render(parse_frontmatter(noted.text)[1])
 
 
 def test_handoff_reads_the_authored_next_step(tmp_path: Path) -> None:
@@ -414,3 +415,137 @@ def test_task_section_labels_preserve_authored_text(
     assert main([*argv, "show", task_id, "--section", label, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["data"]["body"] == "Read these authored notes."
     assert path.read_bytes() == before
+
+
+
+@pytest.mark.parametrize("operation", ["finish", "block", "cancel"])
+@pytest.mark.parametrize("message", [
+    "alpha\u0085beta\u2028gamma\u2029delta",
+    "First line\n===\nLast line",
+    "First line\nSecond line.",
+    "Check the literal marker " + chr(96) + "<!-- note -->" + chr(96),
+    r"Use \* and &amp; as literal text.",
+])
+def test_lifecycle_notes_preserve_plain_text_in_markdown(
+    tmp_path: Path, capsys, operation: str, message: str,
+) -> None:
+    from markdown_it import MarkdownIt
+    from tools.repoctl.cli import main
+
+    task_id, path = task_fixture(tmp_path, body="## Handoff\n\nContinue the investigation.\n")
+    flag = "--summary" if operation == "finish" else "--reason"
+    argv = ["--workspace-root", str(tmp_path), "task"]
+    assert main([*argv, operation, task_id, flag, message, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    task = resolve_task(tmp_path, task_id)
+    assert task.body.startswith("## Handoff\n\nContinue the investigation.\n")
+    inline_text = [
+        "".join(
+            "\n" if child.type in {"softbreak", "hardbreak"} else child.content if child.type == "text" else ""
+            for child in token.children or []
+        )
+        for token in MarkdownIt("commonmark").parse(task.body) if token.type == "inline"
+    ]
+    assert any(text.endswith(": " + message) for text in inline_text)
+    for character in ("\u0085", "\u2028", "\u2029"):
+        if character in message:
+            assert character in path.read_bytes().decode("utf-8")
+    if operation == "block":
+        assert main([*argv, "resume", task_id, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["data"]["blocked_reason"] == message
+        assert main([*argv, "start", task_id, "--json"]) == 0
+        capsys.readouterr()
+        assert resolve_task(tmp_path, task_id).body == task.body
+
+
+def test_authored_frontmatter_keeps_unicode_inside_physical_lines(tmp_path: Path, capsys) -> None:
+    from tools.repoctl.cli import main
+
+    path = tmp_path / "docs/tasks/authored.md"
+    path.parent.mkdir(parents=True)
+    owner = "alpha\u0085beta\u2028gamma\u2029delta<!-- literal -->"
+    owner_line = "owner: " + json.dumps(owner, ensure_ascii=False) + "\r\n"
+    body = "## Handoff\r\n\r\nPreserve this authored body.\r\n"
+    before = "---\r\nid: authored\r\nstatus: todo\r\n" + owner_line + "---\r\n" + body
+    path.write_bytes(before.encode("utf-8"))
+    argv = ["--workspace-root", str(tmp_path), "task"]
+
+    assert main([*argv, "show", "authored", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["frontmatter"]["owner"] == owner
+    assert main([*argv, "start", "authored", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    after = path.read_bytes().decode("utf-8")
+    assert owner_line in after
+    assert parse_frontmatter(after)[0]["owner"] == owner
+    assert parse_frontmatter(after)[1] == body
+
+
+def test_task_transition_preserves_private_file_mode(tmp_path: Path, capsys) -> None:
+    import os
+    import stat
+    from tools.repoctl.cli import main
+
+    if os.name != "posix":
+        pytest.skip("POSIX permission bits")
+    task_id, path = task_fixture(tmp_path)
+    path.chmod(0o600)
+    assert main(["--workspace-root", str(tmp_path), "task", "start", task_id, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+
+@pytest.mark.parametrize("section", ["Handoff", "Execution Log", None])
+@pytest.mark.parametrize("tail", [
+    chr(96) * 3 + "text\nKeep this literal block.\n",
+    "<pre>\nKeep this literal block.\n",
+])
+def test_lifecycle_note_is_a_document_paragraph_before_terminal_blocks(
+    tmp_path: Path, capsys, section: str | None, tail: str,
+) -> None:
+    from markdown_it import MarkdownIt
+    from tools.repoctl.cli import main
+
+    prefix = f"## {section}\n\nOriginal context.\n\n" if section else "Original context.\n\n"
+    body = prefix + tail
+    task_id, path = task_fixture(tmp_path, body=body)
+    argv = ["--workspace-root", str(tmp_path), "task"]
+    assert main([*argv, "finish", task_id, "--summary", "Recorded result.", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    updated = resolve_task(tmp_path, task_id).body
+    assert updated.endswith(tail)
+    if section != "Execution Log":
+        assert body in updated
+    assert main([*argv, "show", task_id, "--section", "Execution Log", "--json"]) == 0
+    log = json.loads(capsys.readouterr().out)["data"]["body"]
+    assert "Recorded result." in MarkdownIt("commonmark").render(log)
+    paragraphs = [
+        token for token in MarkdownIt("commonmark").parse(updated)
+        if token.type == "inline" and token.level == 1
+        and "Recorded result." in "".join(child.content for child in token.children or [] if child.type == "text")
+    ]
+    assert len(paragraphs) == 1
+    assert not any(token.type == "bullet_list_open" for token in MarkdownIt("commonmark").parse(updated))
+    assert updated.count(chr(96) * 3) == body.count(chr(96) * 3)
+    assert updated.count("<pre>") == body.count("<pre>")
+    if section is None:
+        assert updated.startswith("## Execution Log\n\n")
+        assert "## Content" not in updated
+
+
+
+def test_task_create_keeps_a_literal_closing_hash_in_its_generated_title(tmp_path: Path, capsys) -> None:
+    from markdown_it import MarkdownIt
+    from tools.repoctl.cli import main
+
+    title = "Header #"
+    assert main(["--workspace-root", str(tmp_path), "task", "create", title, "--json"]) == 0
+    created = json.loads(capsys.readouterr().out)["data"]
+    task = resolve_task(tmp_path, created["task_id"])
+    tokens = MarkdownIt("commonmark").parse(task.body)
+    headings = [
+        "".join(child.content for child in tokens[index + 1].children or [] if child.type == "text")
+        for index, token in enumerate(tokens) if token.type == "heading_open" and token.tag == "h1"
+    ]
+    assert task.title == title
+    assert headings == [title]

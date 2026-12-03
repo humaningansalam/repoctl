@@ -56,7 +56,7 @@ def test_backlog_add_show_remove_manage_raw_blocks(tmp_path: Path, monkeypatch, 
 
     assert main(["backlog", "add", "Add discount support", "--body-file", str(body), "--json"]) == 0
     added = json.loads(capsys.readouterr().out)["data"]["item"]
-    assert added["raw"] == "- Add discount support\n  Area: backend\n  Likely files: free text only"
+    assert added["raw"] == "-   Add discount support\n\n    Area: backend\n    Likely files: free text only"
 
     assert main(["backlog", "show", added["id"], "--json"]) == 0
     shown = json.loads(capsys.readouterr().out)["data"]["item"]
@@ -89,7 +89,7 @@ def test_backlog_add_body_file_keeps_bullets_inside_raw_block(tmp_path: Path, mo
     assert main(["backlog", "add", "Parent backlog", "--body-file", str(body), "--json"]) == 0
 
     added = json.loads(capsys.readouterr().out)["data"]["item"]
-    assert added["raw"] == "- Parent backlog\n  - looks like another item\n  plain note"
+    assert added["raw"] == "-   Parent backlog\n\n    - looks like another item\n    plain note"
     assert main(["backlog", "list", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert len(payload["data"]["items"]) == 1
@@ -144,9 +144,9 @@ def test_backlog_markdown_body_roundtrip_preserves_board_sections(tmp_path: Path
         encoding="utf-8",
     )
     expected = (
-        "- Cache expiry\n  Motivation.\n\n  ## Details\n\n"
-        "  - First step\n    - Nested step\n\n  ## Backlog\n\n"
-        "  This heading belongs to the item."
+        "-   Cache expiry\n\n    Motivation.\n\n    ## Details\n\n"
+        "    - First step\n      - Nested step\n\n    ## Backlog\n\n"
+        "    This heading belongs to the item."
     )
     monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
 
@@ -244,10 +244,136 @@ def test_backlog_add_preserves_unicode_characters_inside_physical_lines(tmp_path
     assert main([*argv, "add", "Unicode body", "--body-file", str(body), "--json"]) == 0
     added = json.loads(capsys.readouterr().out)["data"]["item"]
     assert added["raw"] == (
-        "- Unicode body\n  alpha\u0085## Details\u2028- keep literal marker\n"
-        "  next physical line\n  last physical line"
+        "-   Unicode body\n\n    alpha\u0085## Details\u2028- keep literal marker\n"
+        "    next physical line\n    last physical line"
     )
 
     assert main([*argv, "show", added["id"], "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["data"]["item"] == added
     assert board.read_bytes().endswith((added["raw"] + "\n").encode("utf-8"))
+
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("title", [
+    "--", "---", "- -", "1. follow-up", "**literal**", "<!-- note -->", "&amp;", r"\*",
+    chr(96) + "code" + chr(96), "alpha\u0085beta\u2028gamma\u2029delta",
+])
+def test_backlog_plain_titles_roundtrip_without_selecting_an_existing_item(
+    tmp_path: Path, capsys, existing: bool, title: str,
+) -> None:
+    board = tmp_path / "docs/BOARD.md"
+    board.parent.mkdir()
+    before = "# Board\n\n## Backlog\n\n" + ("- Existing item\n\n" if existing else "")
+    board.write_text(before, encoding="utf-8")
+    argv = ["--workspace-root", str(tmp_path), "backlog"]
+
+    assert main([*argv, "add", "--json", "--", title]) == 0
+    added = json.loads(capsys.readouterr().out)["data"]["item"]
+    assert added["title"] == title
+    assert main([*argv, "list", "--json"]) == 0
+    items = json.loads(capsys.readouterr().out)["data"]["items"]
+    assert [item["title"] for item in items] == (["Existing item"] if existing else []) + [title]
+    assert items[-1] == added
+    assert main([*argv, "show", added["id"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["item"] == added
+    assert main([*argv, "remove", added["id"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["item"] == added
+    assert board.read_bytes() == before.encode("utf-8")
+
+
+def test_backlog_authored_title_keeps_raw_source_and_returns_inline_text(tmp_path: Path, capsys) -> None:
+    board = tmp_path / "docs/BOARD.md"
+    board.parent.mkdir()
+    raw = "- **Plan** [API](api.md) " + chr(96) + "&amp;" + chr(96)
+    original = "# Board\n\n## Backlog\n\n" + raw + "\n"
+    board.write_text(original, encoding="utf-8")
+
+    assert main(["--workspace-root", str(tmp_path), "backlog", "list", "--json"]) == 0
+    item = json.loads(capsys.readouterr().out)["data"]["items"][0]
+    assert item["title"] == "Plan API &amp;"
+    assert item["raw"] == raw
+    assert item["id"] == "BL-" + sha256(raw.encode("utf-8")).hexdigest()[:12]
+    assert board.read_bytes() == original.encode("utf-8")
+
+
+@pytest.mark.parametrize("body_text", [
+    "    print('first')\n    print('second')\n",
+    "\n    print('first')\n    print('second')\n\n",
+    "\tprint('first')\n\tprint('second')\n",
+])
+def test_backlog_body_file_preserves_its_first_code_block(
+    tmp_path: Path, capsys, body_text: str,
+) -> None:
+    from markdown_it import MarkdownIt
+
+    board = tmp_path / "docs/BOARD.md"
+    board.parent.mkdir()
+    board.write_text("# Board\n\n## Backlog\n\n", encoding="utf-8")
+    body = tmp_path / "body.md"
+    body.write_bytes(body_text.encode("utf-8"))
+    assert main(["--workspace-root", str(tmp_path), "backlog", "add", "Code example",
+                 "--body-file", str(body), "--json"]) == 0
+    added = json.loads(capsys.readouterr().out)["data"]["item"]
+    parser = MarkdownIt("commonmark")
+    original_code = [token.content for token in parser.parse(body_text) if token.type == "code_block"]
+    added_code = [token.content for token in parser.parse(added["raw"]) if token.type == "code_block"]
+    assert original_code
+    assert added_code == original_code
+    assert body.read_bytes() == body_text.encode("utf-8")
+
+
+@pytest.mark.parametrize("operation", ["add", "remove"])
+def test_backlog_publish_preserves_a_concurrent_document_edit(
+    tmp_path: Path, monkeypatch, capsys, operation: str,
+) -> None:
+    from tools.repoctl import board as board_module
+
+    board = tmp_path / "docs/BOARD.md"
+    board.parent.mkdir()
+    before = "# Board\n\n## Backlog\n\n- Original item\n"
+    board.write_text(before, encoding="utf-8")
+    concurrent = before + "\n- Human edit\n"
+    function_name = "add_backlog_item" if operation == "add" else "remove_backlog_item"
+    prepare = getattr(board_module, function_name)
+
+    def prepare_then_edit(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        board.write_text(concurrent, encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(board_module, function_name, prepare_then_edit)
+    item_id = "BL-" + sha256(b"- Original item").hexdigest()[:12]
+    arguments = ["add", "New item"] if operation == "add" else ["remove", item_id]
+    assert main(["--workspace-root", str(tmp_path), "backlog", *arguments, "--json"]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False
+    assert result["problems"][0]["code"] == "board_changed"
+    assert board.read_bytes() == concurrent.encode("utf-8")
+
+
+
+@pytest.mark.parametrize("tail", [
+    chr(96) * 3 + "text\nKeep this literal block.\n",
+    "<pre>\nKeep this literal block.\n",
+])
+def test_backlog_add_keeps_a_terminal_document_block_intact(
+    tmp_path: Path, capsys, tail: str,
+) -> None:
+    board = tmp_path / "docs/BOARD.md"
+    board.parent.mkdir()
+    original = "# Board\n\n## Backlog\n\n- Existing item\n\n" + tail
+    board.write_bytes(original.encode("utf-8"))
+    argv = ["--workspace-root", str(tmp_path), "backlog"]
+
+    assert main([*argv, "add", "New item", "--json"]) == 0
+    added = json.loads(capsys.readouterr().out)["data"]["item"]
+    assert added["title"] == "New item"
+    assert board.read_bytes().endswith(tail.encode("utf-8"))
+    assert main([*argv, "list", "--json"]) == 0
+    assert [item["title"] for item in json.loads(capsys.readouterr().out)["data"]["items"]] == [
+        "Existing item", "New item",
+    ]
+    assert main([*argv, "remove", added["id"], "--json"]) == 0
+    capsys.readouterr()
+    assert board.read_bytes() == original.encode("utf-8")

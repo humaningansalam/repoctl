@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .io import Problem, RepoctlError, atomic_write, find_workspace_root, repoctl_lock
+from .io import Problem, RepoctlError, find_workspace_root, publish_text, repoctl_lock
 
 
 class RepoctlArgumentParser(argparse.ArgumentParser):
@@ -183,11 +183,7 @@ def cmd_task_resume(args: argparse.Namespace) -> int:
 def cmd_task_create(args: argparse.Namespace) -> int:
     from .tasks import apply_task_edit, prepare_task_create
     root = _root(args)
-    body = None
-    if args.body_file:
-        path = Path(args.body_file)
-        with (path if path.is_absolute() else root / path).open(encoding="utf-8", newline="") as handle:
-            body = handle.read()
+    body = _read_authored_text(root, args.body_file) if args.body_file else None
     with repoctl_lock(root):
         edit = prepare_task_create(title=args.title, slug=args.slug, area=args.area, owner=args.owner,
                                    parent=args.parent, repo_ref=args.repo_ref, repo_id=args.repo_id,
@@ -197,11 +193,14 @@ def cmd_task_create(args: argparse.Namespace) -> int:
                         "status": "doing" if args.start else "todo"}, text=f"Created {edit.task_id}: {edit.path}")
 
 
-def _read_text_arg(root: Path, value: str | None, file: str | None) -> str:
-    if file:
-        path = Path(file)
-        return (path if path.is_absolute() else root / path).read_text(encoding="utf-8").strip()
-    return (value or "").strip()
+def _read_authored_text(root: Path, file: str) -> str:
+    path = Path(file)
+    with (path if path.is_absolute() else root / path).open(encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def _read_note_arg(root: Path, value: str | None, file: str | None) -> str:
+    return (_read_authored_text(root, file) if file else value or "").strip()
 
 
 def cmd_task_transition(args: argparse.Namespace) -> int:
@@ -210,11 +209,11 @@ def cmd_task_transition(args: argparse.Namespace) -> int:
     operation = args.command.split(".")[-1]
     with repoctl_lock(root):
         if operation == "finish":
-            edit = prepare_task_finish(root, args.task_id, summary=_read_text_arg(root, args.summary, args.summary_file))
+            edit = prepare_task_finish(root, args.task_id, summary=_read_note_arg(root, args.summary, args.summary_file))
         elif operation == "start":
             edit = prepare_task_start(root, args.task_id)
         else:
-            reason = _read_text_arg(root, args.reason, args.reason_file)
+            reason = _read_note_arg(root, args.reason, args.reason_file)
             prepare = prepare_task_cancel if operation == "cancel" else prepare_task_block
             edit = prepare(root, args.task_id, reason=reason)
         apply_task_edit(root, edit)
@@ -223,31 +222,32 @@ def cmd_task_transition(args: argparse.Namespace) -> int:
                  text=f"{edit.task_id}: {status}")
 
 
-def _board_text(root: Path) -> str:
-    path = root / "docs/BOARD.md"
-    from .markdown import append_section_entry, has_section
-    text = path.read_bytes().decode("utf-8") if path.exists() else "# Board\n"
+def _board_text(source: str | None) -> str:
+    from .markdown import record_section_entry, has_section
+    text = source if source is not None else "# Board\n"
     if not has_section(text, "Backlog"):
-        text = append_section_entry(text, "Backlog", "")
+        text = record_section_entry(text, "Backlog", "")
     return text
 
 
 def cmd_backlog(args: argparse.Namespace) -> int:
-    from .board import append_backlog_item, read_backlog_items, remove_backlog_item, resolve_backlog_item
+    from .board import add_backlog_item, read_backlog_items, remove_backlog_item, resolve_backlog_item
     root = _root(args)
     operation = args.command.split(".")[-1]
+    path = root / "docs/BOARD.md"
     if operation in {"add", "remove"}:
         with repoctl_lock(root):
-            source = _board_text(root)
+            original = path.read_bytes().decode("utf-8") if path.exists() else None
+            source = _board_text(original)
             if operation == "add":
-                body = _read_text_arg(root, "", args.body_file)
-                updated = append_backlog_item(source, args.title, body)
-                item = read_backlog_items(updated)[-1]
+                body = _read_authored_text(root, args.body_file) if args.body_file else ""
+                updated, item = add_backlog_item(source, args.title, body)
             else:
                 updated, item = remove_backlog_item(source, args.backlog_id)
-            atomic_write(root / "docs/BOARD.md", updated)
+            publish_text(path, updated, original_text=original,
+                         changed_code="board_changed", display_path="docs/BOARD.md")
         return _emit(args, {"item": item.to_dict()}, text=f"{operation}: {item.id}")
-    source = _board_text(root)
+    source = _board_text(path.read_bytes().decode("utf-8") if path.exists() else None)
     if operation == "show":
         item = resolve_backlog_item(source, args.backlog_id)
         return _emit(args, {"item": item.to_dict()}, text=item.raw)
@@ -351,8 +351,8 @@ def cmd_knowledge(args: argparse.Namespace) -> int:
     operation = args.command.split(".")[-1]
     warnings: list[Any] = []
     if operation == "add":
-        claim = _read_text_arg(root, args.claim, args.claim_file)
-        reason = _read_text_arg(root, args.reason, args.reason_file)
+        claim = _read_note_arg(root, args.claim, args.claim_file)
+        reason = _read_note_arg(root, args.reason, args.reason_file)
         with repoctl_lock(root):
             data, problems, warnings = add_knowledge_record(
                 root, repo_id=repo_id, kind=args.kind, claim=claim, reason=reason,

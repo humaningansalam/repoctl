@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+from html import escape
 from pathlib import Path
 
 import pytest
+from markdown_it import MarkdownIt
 
 from tools.repoctl.cli import main
 from tests.repoctl.workspace.test_check import add_task, run_json, task_text, write_workspace
@@ -99,7 +101,10 @@ def test_resume_reports_the_current_block_without_replacing_the_authored_handoff
     assert again["data"]["blocked_reason"] is None
     assert again["data"]["handoff"] == handoff
     assert "blocked_reason:" not in path.read_text()
-    assert path.read_text().count("Signing is pending.") == 1
+    code, logged = run_json(tmp_path, capsys, "task", "show", "one", "--section", "Execution Log")
+    assert code == 0
+    rendered = MarkdownIt("commonmark").render(logged["data"]["body"])
+    assert rendered.count(escape(reason)) == 1
     assert path.read_text().count("## Execution Log") == 1
 
 
