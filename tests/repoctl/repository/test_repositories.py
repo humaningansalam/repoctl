@@ -53,6 +53,39 @@ def test_single_direct_repository_and_git_worktree(tmp_path: Path) -> None:
     assert (selected.root_path / ".git").is_file()
 
 
+def test_registered_repository_excludes_its_worktrees_but_not_clones(tmp_path: Path) -> None:
+    source = tmp_path / "repos/main"
+    init_repo(source)
+    (source / "app.py").write_text("answer = 42\n")
+    commit_all(source)
+    adopt_repositories(tmp_path, path="repos/main", repo_id="main")
+    worktree = tmp_path / "repos/feature"
+    clone = tmp_path / "repos/clone"
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", str(worktree), "HEAD"],
+        cwd=source,
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["git", "clone", "-q", str(source), str(clone)],
+        check=True,
+    )
+    (worktree / "worktree_only.py").write_text("feature = True\n")
+    (clone / "clone_only.py").write_text("independent = True\n")
+
+    layout = repo_layout(tmp_path)
+
+    assert [(target.id, target.display_path) for target in layout.targets] == [
+        ("main", "repos/main")
+    ]
+    assert [candidate.display_path for candidate in layout.candidates] == ["repos/clone"]
+    files, problems, data = file_inventory(tmp_path)
+    assert not problems
+    assert data["repository"]["path"] == "repos/main"
+    assert {file.path for file in files} == {"app.py"}
+
+
 def test_explicit_paths_do_not_require_a_repos_directory(tmp_path: Path) -> None:
     init_repo(tmp_path / "git/product")
     selected = adopt_repositories(

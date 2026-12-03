@@ -136,14 +136,14 @@ def resolve_repo_selector_path(
     return RepoSelectorResolution(RepoSelectorStatus.NOT_FOUND, workspace_candidate or normalized)
 
 
-def _git_toplevel(path: Path) -> Path | None:
+def _git_path(path: Path, option: str) -> Path | None:
     if not path.exists():
         return None
-    result = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=path, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
-    if result.returncode != 0:
-        return None
     try:
-        return Path(result.stdout.strip()).resolve()
+        result = subprocess.run(["git", "rev-parse", option], cwd=path, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        return (path / result.stdout.strip()).resolve()
     except OSError:
         return None
 
@@ -152,7 +152,7 @@ def is_git_repo_root(path: Path) -> bool:
     git_marker = path / ".git"
     if not git_marker.exists():
         return False
-    top = _git_toplevel(path)
+    top = _git_path(path, "--show-toplevel")
     try:
         return top == path.resolve()
     except OSError:
@@ -208,7 +208,7 @@ def _configured_targets(root: Path, settings: dict[str, Any]) -> tuple[RepoTarge
         if resolved_root in resolved_roots:
             raise RepoctlError(f"duplicate repository real path: {rel}", code="repository_topology_invalid", path=rel)
         resolved_roots.add(resolved_root)
-        git_top = _git_toplevel(target.root_path)
+        git_top = _git_path(target.root_path, "--show-toplevel")
         git_top_key = git_top.as_posix() if git_top else resolved_root
         if git_top_key in git_toplevels:
             raise RepoctlError(f"duplicate repository git root: {rel}", code="repository_topology_invalid", path=rel)
@@ -242,7 +242,7 @@ def _candidates_for_discovered(root: Path, discovered: list[str]) -> tuple[RepoC
     candidates: list[RepoCandidate] = []
     for rel in discovered:
         path = root / rel
-        top = _git_toplevel(path)
+        top = _git_path(path, "--show-toplevel")
         candidates.append(RepoCandidate(rel, _suggested_id_for_candidate(rel), top.as_posix() if top else ""))
     return tuple(candidates)
 
@@ -251,7 +251,20 @@ def _layout_from_settings(root: Path, settings: dict[str, Any]) -> RepoLayout:
     configured = _configured_targets(root, settings)
     discovered = _discover_git_roots(root)
     if configured is not None:
-        extras = [path for path in discovered if path not in {target.display_path for target in configured}]
+        configured_paths = {target.display_path for target in configured}
+        extras = [path for path in discovered if path not in configured_paths]
+        if extras and configured:
+            registered_common_dirs = {
+                common_dir
+                for target in configured
+                if (target.root_path / ".git").exists()
+                and (common_dir := _git_path(target.root_path, "--git-common-dir")) is not None
+            }
+            if registered_common_dirs:
+                extras = [
+                    path for path in extras
+                    if _git_path(root / path, "--git-common-dir") not in registered_common_dirs
+                ]
         layout = RepoLayout("collection", configured, candidates=_candidates_for_discovered(root, extras))
     elif "repos" in discovered:
         layout = RepoLayout("direct", (_target(root, "main", "repos", identity_source="reserved"),))
