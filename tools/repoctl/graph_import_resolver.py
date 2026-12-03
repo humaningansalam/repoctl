@@ -7,6 +7,7 @@ from posixpath import normpath
 from typing import Literal
 
 from .code_index import CodeIndexEntry, PythonImportOccurrence
+from .component_projection import pubspec_package_name
 from .language_profiles import dart_directives
 
 
@@ -386,11 +387,7 @@ def _dart_package_name(repo: Path | None) -> str:
         return ""
     path = repo / "pubspec.yaml"
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return ""
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("name:"):
-            return stripped.split(":", 1)[1].strip().strip("'\"")
-    return ""
+    return pubspec_package_name(text)

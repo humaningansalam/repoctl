@@ -4,7 +4,9 @@ import ast
 import fnmatch
 import json
 import shlex
-from dataclasses import dataclass, field
+from bisect import bisect_right
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Generic, Iterable, TypeVar
@@ -12,10 +14,10 @@ from urllib.parse import urlparse
 
 from .code_index import CodeIndexEntry
 from .graph_semantic_model import RpcInvocationFact, RpcInvocationStatus, RpcParamsStatus, RpcRoutineStatus, RpcSchemaStatus
-from .io import Problem
+from .io import Problem, source_lines
 
 
-STRUCTURED_RELATION_INPUT_VERSION = 10
+STRUCTURED_RELATION_INPUT_VERSION = 13
 STRUCTURED_EDGE_KIND = "USES_FILE"
 class StructuredRelationType(StrEnum):
     DOCKER_COPY_SOURCE = "docker_copy_source"
@@ -170,8 +172,13 @@ class _YamlNode:
     kind: _YamlKind
     line: int
     scalar: str = ""
+    scalar_source_lines: tuple[tuple[int, int], ...] = ()
     mapping: dict[str, _YamlNode] = field(default_factory=dict)
     sequence: list[_YamlNode] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.kind == _YamlKind.SCALAR and not self.scalar_source_lines:
+            self.scalar_source_lines = ((0, self.line),)
 
 
 class _SyntaxFailure(ValueError):
@@ -194,12 +201,6 @@ class _SqlScope(StrEnum):
     SCRIPT = "script"
     ROUTINE_BODY = "routine_body"
     EXECUTED_BLOCK = "executed_block"
-
-
-@dataclass
-class _SqlTypeContext:
-    catalog_first: bool = True
-    local_catalog_first: bool | None = None
 
 
 class _SqlOperation(StrEnum):
@@ -248,6 +249,7 @@ class _SqlIdentifier:
 class _SqlTypeIdentity:
     parts: tuple[str, ...]
     array: bool = False
+    lookup_context: int | None = None
 
 
 @dataclass(frozen=True, order=True)
@@ -305,6 +307,15 @@ class _SqlFact:
     argument_count: int | None = None
     if_exists: bool = False
     lifecycle_certain: bool = True
+
+
+@dataclass(frozen=True)
+class _SqlStatement:
+    path: str
+    line: int
+    scope: _SqlScope
+    tokens: tuple[_Token, ...]
+    routine_facts: tuple[_SqlFact, ...]
 
 
 class RpcResolutionOutcome(StrEnum):
@@ -460,8 +471,7 @@ def build_structured_file_relations(
     relation_evidence: dict[tuple[str, str], set[StructuredRelationEvidence]] = {}
     sql_definitions: list[_SqlFact] = []
     sql_references: list[_SqlFact] = []
-    sql_lifecycle: list[_SqlFact] = []
-    sql_type_context = _SqlTypeContext()
+    sql_statements: list[_SqlStatement] = []
     docker_sources: dict[str, tuple[_DockerSource, ...]] = {}
     docker_contexts: dict[str, set[str]] = {}
     texts: dict[str, str] = {}
@@ -526,12 +536,12 @@ def build_structured_file_relations(
             if value is not None:
                 add_file_facts(path, value)
         elif kind == "sql":
-            value = accept(path, _sql_facts(text, path=path, _type_context=sql_type_context))
+            value = accept(path, _sql_facts(text, path=path))
             if value is not None:
-                definitions, references, lifecycle = value
+                definitions, references, statements = value
                 sql_definitions.extend(definitions)
                 sql_references.extend(references)
-                sql_lifecycle.extend(lifecycle)
+                sql_statements.extend(statements)
 
     for path in sorted(rpc_source_paths):
         entry = entry_by_path[path]
@@ -622,7 +632,7 @@ def build_structured_file_relations(
 
     sql_paths = {path for path in supported_paths if _structured_file_kind(path) == "sql"}
     failed_sql_paths = sql_paths & failed_paths
-    active_functions = _active_function_inventory(sql_lifecycle)
+    active_functions = _active_function_inventory(sql_statements)
     for source, target, evidence in _resolve_sql_relations(
         sql_definitions, sql_references,
         active_functions=active_functions, failed_sql_paths=failed_sql_paths
@@ -837,7 +847,7 @@ def _dockerfile_instructions(text: str) -> _ParseResult[tuple[tuple[str, str, in
     instructions: list[tuple[str, str, int]] = []
     pending = ""
     start_line = 0
-    for line_number, raw in enumerate(text.splitlines(), start=1):
+    for line_number, raw in enumerate(source_lines(text), start=1):
         stripped = raw.strip()
         if not pending and (not stripped or stripped.startswith("#")):
             continue
@@ -860,7 +870,8 @@ def _dockerfile_instructions(text: str) -> _ParseResult[tuple[tuple[str, str, in
 
 class _YamlParser:
     def __init__(self, text: str) -> None:
-        self.lines = text.splitlines()
+        self.lines = [line.rstrip("\r\n") for line in source_lines(text)]
+        self.final_line_break = text.endswith(("\r", "\n"))
         self.index = 0
 
     def parse(self) -> _YamlNode:
@@ -927,7 +938,7 @@ class _YamlParser:
 
     def _parse_mapping_value(self, value: str, *, parent_indent: int, line: int) -> _YamlNode:
         if value in {"|", "|-", "|+", ">", ">-", ">+"}:
-            return self._parse_block_scalar(parent_indent=parent_indent, line=line, folded=value.startswith(">"))
+            return self._parse_block_scalar(parent_indent=parent_indent, header=value)
         if value:
             return _yaml_inline_node(value, line=line)
         peek = self._peek()
@@ -977,7 +988,8 @@ class _YamlParser:
             values.append(_YamlNode(_YamlKind.MAPPING, line, mapping=item_mapping))
         return _YamlNode(_YamlKind.SEQUENCE, first_line or 1, sequence=values)
 
-    def _parse_block_scalar(self, *, parent_indent: int, line: int, folded: bool) -> _YamlNode:
+    def _parse_block_scalar(self, *, parent_indent: int, header: str) -> _YamlNode:
+        first_body_line = self.index + 1
         cursor = self.index
         collected: list[str] = []
         indents: list[int] = []
@@ -994,8 +1006,48 @@ class _YamlParser:
         trim = min(indents) if indents else parent_indent + 2
         values = [raw[trim:] if len(raw) >= trim else "" for raw in collected]
         self.index = cursor
-        scalar = " ".join(value.strip() for value in values) if folded else "\n".join(values)
-        return _YamlNode(_YamlKind.SCALAR, line, scalar=scalar)
+        last_content = next((index for index in range(len(values) - 1, -1, -1) if values[index]), -1)
+        chunks: list[str] = []
+        origins: list[tuple[int, int]] = []
+        offset = 0
+
+        def append(value: str, line: int) -> None:
+            nonlocal offset
+            if not value:
+                return
+            if not origins or origins[-1][1] != line:
+                origins.append((offset, line))
+            chunks.append(value)
+            offset += len(value)
+
+        def has_line_break(index: int) -> bool:
+            return first_body_line + index < len(self.lines) or self.final_line_break
+
+        for index, value in enumerate(values[:last_content + 1]):
+            line = first_body_line + index
+            append(value, line)
+            if not has_line_break(index):
+                continue
+            if index == last_content:
+                if not header.endswith("-"):
+                    append("\n", line)
+                continue
+            separator = "\n"
+            if header.startswith(">") and value and value[0] not in " \t":
+                following = index + 1
+                while following <= last_content and not values[following]:
+                    following += 1
+                if following <= last_content and values[following][0] not in " \t":
+                    separator = " " if following == index + 1 else ""
+            append(separator, line)
+        if header.endswith("+"):
+            for index in range(last_content + 1, len(values)):
+                if has_line_break(index):
+                    append("\n", first_body_line + index)
+        return _YamlNode(
+            _YamlKind.SCALAR, first_body_line,
+            scalar="".join(chunks), scalar_source_lines=tuple(origins),
+        )
 
 
 def _parse_yaml(text: str) -> _ParseResult[_YamlNode]:
@@ -1191,7 +1243,10 @@ def _workflow_facts(text: str, *, path: str, known_paths: set[str]) -> _ParseRes
                 target = _resolve_workflow_uses(value, known_paths=known_paths)
                 if target:
                     references.append(_ResolvedFileFact(target, StructuredRelationType.WORKFLOW_LOCAL_ACTION, value, line))
-            run_values = _yaml_scalar_values(_yaml_mapping(step, "run"))
+            run_node = _yaml_mapping(step, "run")
+            if run_node is None:
+                continue
+            run_values = _yaml_scalar_values(run_node)
             if not run_values:
                 continue
             step_workdir_values = _yaml_scalar_values(_yaml_mapping(step, "working-directory"))
@@ -1205,7 +1260,7 @@ def _workflow_facts(text: str, *, path: str, known_paths: set[str]) -> _ParseRes
                 run_text,
                 known_paths=known_paths,
                 bases=(base,),
-                line_offset=run_line - 1,
+                source_line_offsets=run_node.scalar_source_lines or ((0, run_line),),
             )
             if shell.status == _ParseStatus.FAILED:
                 return shell
@@ -1254,9 +1309,9 @@ def _shell_facts(
     *,
     known_paths: set[str],
     bases: tuple[str, ...],
-    line_offset: int = 0,
+    source_line_offsets: tuple[tuple[int, int], ...] | None = None,
 ) -> _ParseResult[_FileFacts]:
-    parsed = _shell_commands(text, line_offset=line_offset)
+    parsed = _shell_commands(text, source_line_offsets=source_line_offsets)
     if parsed.status == _ParseStatus.FAILED:
         return parsed
     references: list[_ResolvedFileFact] = []
@@ -1308,44 +1363,97 @@ def _shell_facts(
     return _parsed(_FileFacts(tuple(references), tuple(builds)))
 
 
-def _shell_commands(text: str, *, line_offset: int = 0) -> _ParseResult[tuple[_ShellCommand, ...]]:
-    logical_lines: list[tuple[str, int]] = []
-    pending = ""
-    start_line = 0
-    for line_number, raw in enumerate(text.splitlines(), start=1 + line_offset):
-        stripped = raw.strip()
-        if not pending and (not stripped or stripped.startswith("#")):
+def _shell_commands(
+    text: str, *, source_line_offsets: tuple[tuple[int, int], ...] | None = None,
+) -> _ParseResult[tuple[_ShellCommand, ...]]:
+    if source_line_offsets is None:
+        origins: list[tuple[int, int]] = []
+        offset = 0
+        for line, source in enumerate(source_lines(text), start=1):
+            origins.append((offset, line))
+            offset += len(source)
+        source_line_offsets = tuple(origins)
+    origin_offsets = [offset for offset, _line in source_line_offsets]
+    segments: list[tuple[str, int]] = []
+    fragments: list[str] = []
+    fragment_start = 0
+    command_start: int | None = None
+    quote = ""
+    word_start = True
+    index = 0
+
+    def finish(end: int) -> None:
+        if command_start is not None:
+            segments.append(("".join((*fragments, text[fragment_start:end])), command_start))
+        fragments.clear()
+
+    while index < len(text):
+        char = text[index]
+        if quote == "'":
+            if char == quote:
+                quote = ""
+            index += 1
             continue
-        if not pending:
-            start_line = line_number
-        continued = stripped.endswith("\\")
-        fragment = stripped[:-1].rstrip() if continued else stripped
-        pending = f"{pending} {fragment}".strip()
-        if continued:
+        if char == "\\":
+            if index + 1 < len(text) and text[index + 1] in "\r\n":
+                end = index + 2
+                if text[index + 1:end + 1] == "\r\n":
+                    end += 1
+                fragments.append(text[fragment_start:index])
+                fragment_start = index = end
+                continue
+            if command_start is None:
+                command_start = index
+            word_start = False
+            index += 2
             continue
-        logical_lines.append((pending, start_line))
-        pending = ""
-    if pending:
-        return _parse_failed("graph_structured_shell_parse_failed", "shell continuation is incomplete", start_line)
+        if quote:
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char in "'\"":
+            if command_start is None:
+                command_start = index
+            quote = char
+            word_start = False
+            index += 1
+            continue
+        if char == "#" and word_start:
+            finish(index)
+            command_start = None
+            while index < len(text) and text[index] not in "\r\n":
+                index += 1
+            fragment_start = index
+            continue
+        if char in ";&|\r\n":
+            finish(index)
+            command_start = None
+            if char == "\r" and text[index:index + 2] == "\r\n":
+                index += 1
+            index += 1
+            fragment_start = index
+            word_start = True
+            continue
+        if char in " \t":
+            word_start = True
+            index += 1
+            continue
+        if command_start is None:
+            command_start = index
+        word_start = False
+        index += 1
+    finish(len(text))
+
     commands: list[_ShellCommand] = []
-    for line, line_number in logical_lines:
+    for command, start in segments:
+        line = source_line_offsets[bisect_right(origin_offsets, start) - 1][1]
         try:
-            lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|")
-            lexer.commenters = "#"
-            lexer.whitespace_split = True
-            tokens = list(lexer)
+            tokens = tuple(shlex.split(command, comments=False, posix=True))
         except ValueError as exc:
-            return _parse_failed("graph_structured_shell_parse_failed", str(exc), line_number)
-        segment: list[str] = []
-        for token in tokens:
-            if token and all(char in ";&|" for char in token):
-                if segment:
-                    commands.append(_ShellCommand(tuple(segment), line_number))
-                    segment = []
-            else:
-                segment.append(token)
-        if segment:
-            commands.append(_ShellCommand(tuple(segment), line_number))
+            return _parse_failed("graph_structured_shell_parse_failed", str(exc), line)
+        if tokens:
+            commands.append(_ShellCommand(tokens, line))
     return _parsed(tuple(commands))
 
 
@@ -1489,31 +1597,27 @@ def _sql_facts(
     path: str,
     _scope: _SqlScope = _SqlScope.SCRIPT,
     _line_offset: int = 0,
-    _type_context: _SqlTypeContext | None = None,
-) -> _ParseResult[tuple[list[_SqlFact], list[_SqlFact], list[_SqlFact]]]:
-    type_context = _type_context if _type_context is not None else _SqlTypeContext()
+) -> _ParseResult[tuple[list[_SqlFact], list[_SqlFact], list[_SqlStatement]]]:
     token_result = _sql_tokens(text, line_offset=_line_offset)
     if token_result.status == _ParseStatus.FAILED:
         return token_result
     definitions: list[_SqlFact] = []
     references: list[_SqlFact] = []
-    lifecycle: list[_SqlFact] = []
+    events: list[_SqlStatement] = []
     for statement in _sql_statements(list(token_result.value or ())):
-        if _scope != _SqlScope.ROUTINE_BODY:
-            _sql_observe_type_context(statement, type_context, certain=_scope == _SqlScope.SCRIPT)
+        routine_facts: list[_SqlFact] = []
         if statement and _sql_keyword(statement[0], "do"):
             body = _sql_body_string(statement, anonymous=True)
             if body is not None:
                 nested = _sql_facts(
                     body.value, path=path, _line_offset=body.line - 1,
-                    _type_context=type_context,
                     _scope=_SqlScope.ROUTINE_BODY if _scope == _SqlScope.ROUTINE_BODY else _SqlScope.EXECUTED_BLOCK,
                 )
                 if nested.status == _ParseStatus.FAILED:
                     return nested
                 if nested.value is not None:
                     references.extend(nested.value[1])
-                    lifecycle.extend(nested.value[2])
+                    events.extend(nested.value[2])
         ctes = _sql_cte_names(statement)
         index = 0
         while index < len(statement):
@@ -1541,7 +1645,7 @@ def _sql_facts(
                     identity, cursor = _sql_identifier(statement, cursor)
                     signature = None
                     if identity is not None and object_kind == _SqlObjectKind.ROUTINE:
-                        signature, cursor = _sql_routine_signature(statement, cursor, catalog_first=type_context.catalog_first)
+                        signature, cursor = _sql_routine_signature(statement, cursor)
                     if identity is not None:
                         definition = _SqlFact(
                             path,
@@ -1559,12 +1663,12 @@ def _sql_facts(
                             definitions.append(definition)
                         if object_kind == _SqlObjectKind.ROUTINE:
                             if _scope != _SqlScope.ROUTINE_BODY:
-                                lifecycle.append(definition)
+                                routine_facts.append(definition)
                             body = _sql_body_string(statement[cursor:])
                             if body is not None:
                                 nested = _sql_facts(
                                     body.value, path=path, _scope=_SqlScope.ROUTINE_BODY,
-                                    _line_offset=body.line - 1, _type_context=type_context,
+                                    _line_offset=body.line - 1,
                                 )
                                 if nested.status == _ParseStatus.FAILED:
                                     return nested
@@ -1593,9 +1697,9 @@ def _sql_facts(
                     identity, cursor = _sql_identifier(statement, cursor)
                     if identity is None:
                         break
-                    signature, cursor = _sql_routine_signature(statement, cursor, catalog_first=type_context.catalog_first)
+                    signature, cursor = _sql_routine_signature(statement, cursor)
                     if _scope != _SqlScope.ROUTINE_BODY:
-                        lifecycle.append(
+                        routine_facts.append(
                             _SqlFact(
                                 path,
                                 token.line,
@@ -1680,80 +1784,13 @@ def _sql_facts(
                         )
                     )
             index += 1
-    return _parsed((definitions, references, lifecycle))
+        if statement and _scope != _SqlScope.ROUTINE_BODY:
+            events.append(_SqlStatement(path, statement[0].line, _scope, tuple(statement), tuple(routine_facts)))
+    return _parsed((definitions, references, events))
 
 
 def _sql_keyword(token: _Token, value: str) -> bool:
     return token.kind == _TokenKind.IDENTIFIER and not token.quoted and token.value == value
-
-
-def _sql_observe_type_context(
-    tokens: list[_Token], context: _SqlTypeContext, *, certain: bool,
-) -> None:
-    if not tokens:
-        return
-    if certain and any(_sql_keyword(tokens[0], value) for value in {"commit", "end"}):
-        if context.local_catalog_first is not None:
-            context.catalog_first = context.local_catalog_first
-            context.local_catalog_first = None
-        return
-    if _sql_keyword(tokens[0], "reset") and len(tokens) > 1 and tokens[1].value in {"search_path", "all"}:
-        context.catalog_first = False
-        context.local_catalog_first = None
-        return
-    if _sql_keyword(tokens[0], "rollback"):
-        # Source files do not identify the session's pre-transaction settings.
-        context.catalog_first = False
-        context.local_catalog_first = None
-        return
-    if not certain:
-        for index, token in enumerate(tokens):
-            if _sql_keyword(token, "set"):
-                cursor = index + 1
-                if cursor < len(tokens) and tokens[cursor].value in {"local", "session"}:
-                    cursor += 1
-                if cursor < len(tokens) and tokens[cursor].value == "search_path":
-                    context.catalog_first = False
-                    context.local_catalog_first = None
-                    return
-    for index, token in enumerate(tokens[:-2]):
-        if (not certain or _sql_keyword(tokens[0], "select")) and _sql_keyword(token, "set_config") and tokens[index + 1].value == "(" and tokens[index + 2].kind == _TokenKind.STRING and tokens[index + 2].value == "search_path":
-            context.catalog_first = False
-            context.local_catalog_first = None
-            return
-    if not _sql_keyword(tokens[0], "set"):
-        return
-    cursor = 1
-    local = cursor < len(tokens) and _sql_keyword(tokens[cursor], "local")
-    if cursor < len(tokens) and any(_sql_keyword(tokens[cursor], modifier) for modifier in {"local", "session"}):
-        cursor += 1
-    if cursor >= len(tokens) or tokens[cursor].value != "search_path":
-        return
-    cursor += 1
-    previous_catalog_first = context.catalog_first
-    if local:
-        if context.local_catalog_first is None:
-            context.local_catalog_first = previous_catalog_first
-    else:
-        context.local_catalog_first = None
-    context.catalog_first = False
-    if not certain or cursor >= len(tokens) or tokens[cursor].value not in {"=", "to"}:
-        return
-    values = tokens[cursor + 1 :]
-    if len(values) == 1 and values[0].kind == _TokenKind.STRING:
-        parsed = _sql_tokens(values[0].value)
-        if parsed.status == _ParseStatus.FAILED:
-            return
-        values = list(parsed.value or ())
-    schemas: list[str] = []
-    for item in _split_top_level(values, ","):
-        if len(item) != 1 or item[0].kind not in {_TokenKind.IDENTIFIER, _TokenKind.STRING} or _sql_keyword(item[0], "default"):
-            return
-        schemas.append(item[0].value)
-    if schemas:
-        catalog_first = "pg_catalog" not in schemas or schemas[0] == "pg_catalog"
-        # LOCAL can be ignored when no transaction is open outside this source.
-        context.catalog_first = catalog_first and (previous_catalog_first if local else True)
 
 
 def _sql_body_string(tokens: list[_Token], *, anonymous: bool = False) -> _Token | None:
@@ -1969,7 +2006,7 @@ _SQL_CATALOG_TYPES = {
 _SQL_INTERVAL_FIELDS = {"year", "month", "day", "hour", "minute", "second", "to"}
 
 
-def _sql_type_identity(tokens: list[_Token], *, catalog_first: bool = True) -> _SqlTypeIdentity | None:
+def _sql_type_identity(tokens: list[_Token]) -> _SqlTypeIdentity | None:
     values: list[_Token] = []
     modifiers: list[list[_Token]] = []
     array = False
@@ -2019,20 +2056,17 @@ def _sql_type_identity(tokens: list[_Token], *, catalog_first: bool = True) -> _
     if identity is None or end != len(values):
         return None
     parts = identity.key
-    if len(parts) == 1 and (parts[0] in _SQL_CATALOG_TYPES or (parts[0].startswith("_") and parts[0][1:] in _SQL_CATALOG_TYPES)) and not catalog_first:
-        return None
-    if len(parts) == 1 and parts[0] in _SQL_CATALOG_TYPES:
-        parts = ("pg_catalog", parts[0])
-    if (len(parts) == 1 or parts[:-1] == ("pg_catalog",)) and parts[-1].startswith("_") and parts[-1][1:] in _SQL_CATALOG_TYPES:
-        parts = ("pg_catalog", parts[-1][1:])
-        array = True
     return _SqlTypeIdentity(parts, array)
 
 
 def _sql_type_comparison(left: _SqlTypeIdentity, right: _SqlTypeIdentity) -> bool | None:
-    if left == right:
+    if left == right and (len(left.parts) > 1 or left.lookup_context is not None):
         return True
-    if left.array != right.array or left.parts[-1] != right.parts[-1]:
+    if left.array != right.array:
+        if left.parts[:-1] == right.parts[:-1] == ("pg_catalog",):
+            return False
+        return None
+    if left.parts[-1] != right.parts[-1]:
         return False
     if len(left.parts) > 1 and len(right.parts) > 1:
         return False
@@ -2041,9 +2075,11 @@ def _sql_type_comparison(left: _SqlTypeIdentity, right: _SqlTypeIdentity) -> boo
 
 
 def _sql_signature_comparison(
-    left: tuple[_SqlTypeIdentity, ...],
-    right: tuple[_SqlTypeIdentity, ...],
+    left: tuple[_SqlTypeIdentity, ...] | None,
+    right: tuple[_SqlTypeIdentity, ...] | None,
 ) -> bool | None:
+    if left is None or right is None:
+        return None
     if len(left) != len(right):
         return False
     comparisons = tuple(_sql_type_comparison(a, b) for a, b in zip(left, right, strict=True))
@@ -2053,7 +2089,7 @@ def _sql_signature_comparison(
 
 
 def _sql_routine_signature(
-    tokens: list[_Token], start: int, *, catalog_first: bool = True,
+    tokens: list[_Token], start: int,
 ) -> tuple[_SqlRoutineSignature | None, int]:
     if start >= len(tokens) or tokens[start].value != "(":
         return None, start
@@ -2062,10 +2098,10 @@ def _sql_routine_signature(
         return None, end
     inner = tokens[start + 1 : end - 1]
     parameters = _split_top_level(inner, ",")
-    return _SqlRoutineSignature(tuple(_sql_routine_parameter(parameter, catalog_first=catalog_first) for parameter in parameters if parameter)), end
+    return _SqlRoutineSignature(tuple(_sql_routine_parameter(parameter) for parameter in parameters if parameter)), end
 
 
-def _sql_routine_parameter(tokens: list[_Token], *, catalog_first: bool = True) -> _SqlRoutineParameter:
+def _sql_routine_parameter(tokens: list[_Token]) -> _SqlRoutineParameter:
     values = list(tokens)
     mode = "in"
     if values and any(_sql_keyword(values[0], value) for value in {"in", "out", "inout", "variadic"}):
@@ -2077,11 +2113,11 @@ def _sql_routine_parameter(tokens: list[_Token], *, catalog_first: bool = True) 
             has_default = True
             break
     name = ""
-    identity = _sql_type_identity(values, catalog_first=catalog_first)
+    identity = _sql_type_identity(values)
     if identity is None and len(values) >= 2 and values[0].kind == _TokenKind.IDENTIFIER and values[1].value != ".":
         name = values[0].value
         values = values[1:]
-        identity = _sql_type_identity(values, catalog_first=catalog_first)
+        identity = _sql_type_identity(values)
     return _SqlRoutineParameter(
         name=name, type_name=_sql_type_text(values), type_identity=identity,
         mode=mode, has_default=has_default,
@@ -2960,66 +2996,514 @@ class _ActiveRoutineInventory:
     incomplete_names: frozenset[str]
 
 
-def _active_function_inventory(lifecycle: list[_SqlFact]) -> _ActiveRoutineInventory:
-    explicit_identities: dict[str, set[tuple[str, ...]]] = {}
-    for event in lifecycle:
-        if event.routine_kind != _SqlRoutineKind.FUNCTION or len(event.identity.key) <= 1:
-            continue
-        explicit_identities.setdefault(event.identity.short_key, set()).add(event.identity.key)
+_SqlRoutineKey = tuple[tuple[str, ...], tuple[_SqlTypeIdentity, ...] | None, int | None]
 
-    incomplete_names: set[str] = set()
 
-    def canonical_identity(event: _SqlFact) -> tuple[str, ...] | None:
-        if len(event.identity.key) > 1:
-            return event.identity.key
-        explicit = explicit_identities.get(event.identity.short_key, set())
-        if len(explicit) == 1:
-            return next(iter(explicit))
-        if len(explicit) > 1:
-            incomplete_names.add(event.identity.short_key)
+@dataclass
+class _SqlState:
+    routines: dict[_SqlRoutineKey, _ActiveRoutine] = field(default_factory=dict)
+    incomplete_names: set[str] = field(default_factory=set)
+    search_path: tuple[str, ...] | None = None
+    session_search_path: tuple[str, ...] | None = None
+    schemas: set[str] = field(default_factory=set)
+    absent_schemas: set[str] = field(default_factory=set)
+    types: dict[tuple[str, ...], bool] = field(default_factory=dict)
+    unknown_changes: bool = False
+    namespace_context: int = 0
+    session_namespace_context: int = 0
+    type_context: int = 0
+    session_type_context: int = 0
+    next_lookup_context: int = 1
+
+    def lookup_path(self) -> tuple[str, ...] | None:
+        if self.search_path is None or "pg_catalog" in self.search_path:
+            return self.search_path
+        return ("pg_catalog", *self.search_path)
+
+    def catalog_changed(self, *, namespace: bool = True, types: bool = True) -> None:
+        shared_namespace = self.namespace_context == self.session_namespace_context
+        shared_types = self.type_context == self.session_type_context
+        current_context = self.next_lookup_context
+        self.next_lookup_context += 1
+        session_context = current_context
+        if (namespace and not shared_namespace) or (types and not shared_types):
+            session_context = self.next_lookup_context
+            self.next_lookup_context += 1
+        if namespace:
+            self.namespace_context = current_context
+            self.session_namespace_context = current_context if shared_namespace else session_context
+        if types:
+            self.type_context = current_context
+            self.session_type_context = current_context if shared_types else session_context
+
+    def bind_type(self, identity: _SqlTypeIdentity | None) -> _SqlTypeIdentity | None:
+        if identity is None:
             return None
-        return event.identity.key
+        parts, array = identity.parts, identity.array
+        name = parts[-1]
+        catalog_name = name[1:] if name.startswith("_") and name[1:] in _SQL_CATALOG_TYPES else name
+        if len(parts) > 1:
+            if parts[:-1] == ("pg_catalog",) and catalog_name != name:
+                return _SqlTypeIdentity(("pg_catalog", catalog_name), True)
+            return identity
+        search = self.lookup_path()
+        if search is not None:
+            for schema in search:
+                if schema in self.absent_schemas:
+                    continue
+                if schema == "pg_catalog" and catalog_name in _SQL_CATALOG_TYPES:
+                    return _SqlTypeIdentity((schema, catalog_name), array or catalog_name != name)
+                presence = self.types.get((schema, name))
+                if presence is True:
+                    return _SqlTypeIdentity((schema, name), array)
+                if presence is False:
+                    continue
+                if schema != "pg_catalog":
+                    break
+        return replace(identity, lookup_context=self.type_context)
 
-    active: dict[tuple[tuple[str, ...], tuple[_SqlTypeIdentity, ...]], _ActiveRoutine] = {}
-    for event in sorted(lifecycle, key=lambda item: (item.path, item.line)):
-        if event.routine_kind != _SqlRoutineKind.FUNCTION:
-            continue
-        identity_key = canonical_identity(event)
-        signature = event.routine_signature
-        signature_key = signature.identity_key if signature is not None else None
-        if identity_key is None or signature_key is None or not event.lifecycle_certain:
-            incomplete_names.add(event.identity.short_key)
-            continue
-        key = (identity_key, signature_key)
-        uncertain_signature = any(
-            name == identity_key and _sql_signature_comparison(types, signature_key) is None
-            for name, types in active
-        )
-        if uncertain_signature:
-            incomplete_names.add(event.identity.short_key)
-        if event.operation == _SqlOperation.DROP:
-            removed = active.pop(key, None)
-            if removed is None and (not event.if_exists or uncertain_signature):
-                incomplete_names.add(event.identity.short_key)
-            continue
-        if event.operation == _SqlOperation.REPLACE:
-            active[key] = _ActiveRoutine(event, identity_key)
-            continue
-        if event.operation == _SqlOperation.CREATE:
-            if key in active:
-                incomplete_names.add(event.identity.short_key)
+
+    def bind_signature(self, signature: _SqlRoutineSignature | None) -> _SqlRoutineSignature | None:
+        if signature is None:
+            return None
+        return _SqlRoutineSignature(tuple(
+            replace(parameter, type_identity=self.bind_type(parameter.type_identity))
+            for parameter in signature.parameters
+        ))
+
+    def creation_identity(self, identity: _SqlIdentifier) -> tuple[str, ...]:
+        if len(identity.key) > 1 or self.search_path is None:
+            return identity.key
+        for schema in self.search_path:
+            if schema in self.absent_schemas:
                 continue
-            active[key] = _ActiveRoutine(event, identity_key)
+            if schema in {"$user", "pg_temp"}:
+                return identity.key
+            if schema == "pg_catalog" or schema in self.schemas or len(self.search_path) == 1:
+                return (schema, identity.short_key)
+            break
+        return identity.key
+
+
+    def matching_keys(
+        self, identity: _SqlIdentifier, signature: _SqlRoutineSignature | None,
+    ) -> tuple[list[_SqlRoutineKey], bool]:
+        search = self.lookup_path()
+        types = signature.identity_key if signature is not None else None
+        if signature is not None and types is None:
+            return [], True
+        matched: list[_SqlRoutineKey] = []
+        uncertain = False
+        for key in self.routines:
+            name, existing_types, context = key
+            if name[-1] != identity.short_key:
+                continue
+            comparison = True if types is None else _sql_signature_comparison(existing_types, types)
+            if comparison is False:
+                continue
+            if len(identity.key) > 1:
+                namespace_match = name == identity.key if len(name) > 1 else None
+            elif len(name) == 1:
+                namespace_match = True if context == self.namespace_context else None
+            elif search is None:
+                namespace_match = None
+            else:
+                namespace_match = name[0] in search
+            if namespace_match is False:
+                continue
+            if comparison is None or namespace_match is None:
+                uncertain = True
+            else:
+                matched.append(key)
+        if len(identity.key) == 1 and search:
+            symbolic = [key for key in matched if len(key[0]) == 1]
+            qualified = [key for key in matched if len(key[0]) > 1]
+            if symbolic:
+                return symbolic, uncertain or bool(qualified)
+            for schema in search:
+                selected = [key for key in qualified if key[0][0] == schema]
+                if selected:
+                    return selected, uncertain
+        return matched, uncertain
+
+
+    def apply_routine(self, event: _SqlFact) -> None:
+        if event.routine_kind != _SqlRoutineKind.FUNCTION:
+            return
+        signature = self.bind_signature(event.routine_signature)
+        if event.operation == _SqlOperation.DROP:
+            keys, uncertain = self.matching_keys(event.identity, signature)
+            if not event.lifecycle_certain or uncertain or len(keys) > 1 or (not keys and not event.if_exists):
+                self.incomplete_names.add(event.identity.short_key)
+            elif keys:
+                del self.routines[keys[0]]
+            return
+        identity = self.creation_identity(event.identity)
+        types = signature.identity_key if signature is not None else None
+        if types is None:
+            self.incomplete_names.add(event.identity.short_key)
+        context = self.namespace_context if len(identity) == 1 else None
+        key = (identity, types, context)
+        uncertain = not event.lifecycle_certain or types is None
+        for name, existing_types, existing_context in self.routines:
+            if name[-1] != identity[-1]:
+                continue
+            possible_namespace = name == identity or len(name) == 1 or len(identity) == 1
+            comparison = _sql_signature_comparison(existing_types, types)
+            same_binding = name == identity and context == existing_context
+            if possible_namespace and (comparison is None or (not same_binding and comparison is not False)):
+                uncertain = True
+        if uncertain or (event.operation == _SqlOperation.CREATE and key in self.routines):
+            self.incomplete_names.add(event.identity.short_key)
+            # Preserve both possible declarations instead of overwriting a candidate.
+            context = self.next_lookup_context
+            self.next_lookup_context += 1
+            key = (identity, types, context)
+        self.routines[key] = _ActiveRoutine(replace(event, routine_signature=signature), identity)
+        if len(identity) > 1:
+            self.schemas.add(identity[0])
+            self.absent_schemas.discard(identity[0])
+
+
+    def rename_routine(self, tokens: list[_Token]) -> None:
+        identity, cursor = _sql_identifier(tokens, 2)
+        if identity is None:
+            return
+        signature, cursor = _sql_routine_signature(tokens, cursor)
+        operation = _token_values(tokens, cursor, 2)
+        if operation not in {("rename", "to"), ("set", "schema")}:
+            return
+        target, _ = _sql_identifier(tokens, cursor + 2)
+        if target is None or len(target.key) != 1:
+            self.incomplete_names.add(identity.short_key)
+            return
+        keys, uncertain = self.matching_keys(identity, self.bind_signature(signature))
+        if uncertain or len(keys) != 1:
+            self.incomplete_names.add(identity.short_key)
+            self.incomplete_names.add(target.short_key if operation == ("rename", "to") else identity.short_key)
+            return
+        key = keys[0]
+        old_name, types, context = key
+        new_name = (*old_name[:-1], target.short_key) if operation == ("rename", "to") else (target.short_key, old_name[-1])
+        new_key = (new_name, types, context if len(new_name) == 1 else None)
+        if new_key in self.routines:
+            self.incomplete_names.update({old_name[-1], new_name[-1]})
+            return
+        self.routines[new_key] = replace(self.routines.pop(key), identity_key=new_name)
+        if len(new_name) > 1:
+            self.schemas.add(new_name[0])
+            self.absent_schemas.discard(new_name[0])
+
+
+    def rename_schema(self, old: str, new: str) -> None:
+        self.catalog_changed()
+        routines = {}
+        for (name, _, context), routine in self.routines.items():
+            new_name = (new, *name[1:]) if len(name) > 1 and name[0] == old else name
+            signature = routine.fact.routine_signature
+            if signature is None:
+                routines[(new_name, None, context)] = replace(routine, identity_key=new_name)
+                continue
+            parameters = tuple(
+                replace(parameter, type_identity=_SqlTypeIdentity(
+                    (new, *parameter.type_identity.parts[1:]), parameter.type_identity.array,
+                ))
+                if parameter.type_identity is not None and len(parameter.type_identity.parts) > 1
+                and parameter.type_identity.parts[0] == old else parameter
+                for parameter in signature.parameters
+            )
+            updated = _SqlRoutineSignature(parameters)
+            routines[(new_name, updated.identity_key, context)] = _ActiveRoutine(
+                replace(routine.fact, routine_signature=updated), new_name,
+            )
+        self.routines = routines
+        self.types = {
+            (new, *name[1:]) if len(name) > 1 and name[0] == old else name: present
+            for name, present in self.types.items()
+        }
+        self.schemas.discard(old)
+        self.schemas.add(new)
+        self.absent_schemas.add(old)
+        self.absent_schemas.discard(new)
+
+    def drop_schema(self, schema: str, *, cascade: bool, if_exists: bool) -> None:
+        if if_exists and schema in self.absent_schemas:
+            return
+        affected = [
+            key for key in self.routines
+            if (len(key[0]) > 1 and key[0][0] == schema)
+            or any(len(identity.parts) > 1 and identity.parts[0] == schema for identity in (key[1] or ()))
+        ]
+        if affected and not cascade:
+            self.incomplete_names.update(key[0][-1] for key in affected)
+            return
+        self.catalog_changed()
+        for key in affected:
+            del self.routines[key]
+        if cascade:
+            # SQL body and extension dependencies may reach outside this schema.
+            self.incomplete_names.update(key[0][-1] for key in self.routines)
+        self.types = {name: present for name, present in self.types.items() if name[0] != schema}
+        self.schemas.discard(schema)
+        self.absent_schemas.add(schema)
+
+    def change_type(self, tokens: list[_Token]) -> None:
+        dropping = _sql_keyword(tokens[0], "drop")
+        if_exists = dropping and _token_values(tokens, 2, 2) == ("if", "exists")
+        cursor = 4 if if_exists else 2
+        while cursor < len(tokens):
+            identity, cursor = _sql_identifier(tokens, cursor)
+            if identity is None:
+                return
+            bound = self.bind_type(_SqlTypeIdentity(identity.key))
+            assert bound is not None
+            old_name = bound.parts if len(bound.parts) > 1 else None
+            new_name: tuple[str, ...] | None = None
+            if not dropping:
+                operation = _token_values(tokens, cursor, 2)
+                if operation not in {("rename", "to"), ("set", "schema")}:
+                    return
+                target, _ = _sql_identifier(tokens, cursor + 2)
+                if target is None or len(target.key) != 1:
+                    return
+                if operation == ("set", "schema"):
+                    new_name = (target.short_key, identity.short_key)
+                elif old_name is not None:
+                    new_name = (*old_name[:-1], target.short_key)
+            known_noop = if_exists and old_name is not None and self.types.get(old_name) is False
+            if not known_noop:
+                self.catalog_changed(namespace=False)
+                if any(_sql_keyword(token, "cascade") for token in tokens):
+                    self.incomplete_names.update(key[0][-1] for key in self.routines)
+                self.incomplete_names.update(
+                    name[-1] for name, types, _ in self.routines
+                    if any(value.parts[-1] == identity.short_key for value in (types or ()))
+                )
+                if old_name is not None:
+                    self.types[old_name] = False
+                else:
+                    search = self.lookup_path()
+                    self.types = {
+                        name: present for name, present in self.types.items()
+                        if name[-1] != identity.short_key or (search is not None and name[0] not in search)
+                    }
+                if new_name is not None:
+                    self.types[new_name] = True
+                    self.schemas.add(new_name[0])
+                    self.absent_schemas.discard(new_name[0])
+            if not dropping or cursor >= len(tokens) or tokens[cursor].value != ",":
+                return
+            cursor += 1
+
+    def observe_schema_and_types(self, tokens: list[_Token]) -> None:
+        prefix = _token_values(tokens, 0, 2)
+        if prefix == ("alter", "schema"):
+            name, cursor = _sql_identifier(tokens, 2)
+            if name is not None and _token_values(tokens, cursor, 2) == ("rename", "to"):
+                target, _ = _sql_identifier(tokens, cursor + 2)
+                if target is not None:
+                    self.rename_schema(name.short_key, target.short_key)
+            return
+        if prefix == ("drop", "schema"):
+            cursor = 4 if _token_values(tokens, 2, 2) == ("if", "exists") else 2
+            while cursor < len(tokens):
+                name, cursor = _sql_identifier(tokens, cursor)
+                if name is None:
+                    break
+                self.drop_schema(
+                    name.short_key, cascade=any(_sql_keyword(token, "cascade") for token in tokens),
+                    if_exists=_token_values(tokens, 2, 2) == ("if", "exists"),
+                )
+                if cursor >= len(tokens) or tokens[cursor].value != ",":
+                    break
+                cursor += 1
+            return
+        if prefix in {("alter", "type"), ("drop", "type"), ("alter", "domain"), ("drop", "domain")}:
+            self.change_type(tokens)
+            return
+        if prefix in {("drop", "owned"), ("drop", "extension")} or (
+            tokens[0].value in {"drop", "alter"}
+            and any(_sql_keyword(token, "cascade") for token in tokens)
+        ):
+            self.catalog_changed()
+            self.incomplete_names.update(key[0][-1] for key in self.routines)
+        if prefix in {("alter", "routine"), ("drop", "routine")}:
+            identity, _ = _sql_identifier(tokens, 2)
+            if identity is not None:
+                self.incomplete_names.add(identity.short_key)
+            return
+        if len(tokens) < 2 or not _sql_keyword(tokens[0], "create"):
+            return
+        kind = tokens[1].value
+        if kind not in {"schema", "type", "domain"}:
+            return
+        cursor = 5 if _token_values(tokens, 2, 3) == ("if", "not", "exists") else 2
+        identity, _ = _sql_identifier(tokens, cursor)
+        if identity is None:
+            return
+        if kind == "schema":
+            if cursor != 5 or identity.short_key not in self.schemas:
+                self.catalog_changed(types=any(_sql_keyword(token, "create") for token in tokens[cursor:]))
+            self.schemas.add(identity.short_key)
+            self.absent_schemas.discard(identity.short_key)
+        else:
+            name = self.creation_identity(identity)
+            self.catalog_changed(namespace=False)
+            if len(name) > 1:
+                self.types[name] = True
+                self.schemas.add(name[0])
+                self.absent_schemas.discard(name[0])
+
+    def set_search_path(self, path: tuple[str, ...] | None, *, local: bool, in_transaction: bool) -> None:
+        if local and not in_transaction:
+            return
+        if path != self.search_path or path is None:
+            self.namespace_context = self.next_lookup_context
+            self.type_context = self.next_lookup_context
+            self.next_lookup_context += 1
+        self.search_path = path
+        if not local:
+            self.session_search_path = path
+            self.session_namespace_context = self.namespace_context
+            self.session_type_context = self.type_context
+
+    def observe_uncertain(self, tokens: list[_Token]) -> None:
+        for index, token in enumerate(tokens):
+            if token.kind != _TokenKind.IDENTIFIER or token.quoted:
+                continue
+            tail = tokens[index:]
+            prefix = _token_values(tail, 0, 2)
+            if token.value == "set" and any(item.value == "search_path" for item in tail[1:3]):
+                self.set_search_path(None, local=False, in_transaction=True)
+            elif token.value == "execute" and len(tail) > 1 and tail[1].value not in {"function", "procedure"}:
+                self.catalog_changed()
+                self.unknown_changes = True
+            elif prefix in {("alter", "function"), ("alter", "routine"), ("drop", "routine")}:
+                identity, cursor = _sql_identifier(tail, 2)
+                if identity is not None:
+                    self.incomplete_names.add(identity.short_key)
+                    _, cursor = _sql_routine_signature(tail, cursor)
+                    if _token_values(tail, cursor, 2) == ("rename", "to"):
+                        target, _ = _sql_identifier(tail, cursor + 2)
+                        if target is not None:
+                            self.incomplete_names.add(target.short_key)
+            elif prefix in {("create", "schema"), ("alter", "schema"), ("drop", "schema")}:
+                self.catalog_changed()
+                self.incomplete_names.update(key[0][-1] for key in self.routines)
+            elif token.value in {"create", "alter", "drop"} and len(tail) > 1 and tail[1].value in {"type", "domain", "extension"}:
+                self.catalog_changed()
+                self.unknown_changes = True
+
+
+def _sql_search_path_value(tokens: list[_Token]) -> tuple[str, ...] | None:
+    if len(tokens) == 1 and tokens[0].kind == _TokenKind.STRING:
+        parsed = _sql_tokens(tokens[0].value)
+        if parsed.status == _ParseStatus.FAILED:
+            return None
+        tokens = list(parsed.value or ())
+    schemas = []
+    for item in _split_top_level(tokens, ","):
+        if len(item) != 1 or item[0].kind not in {_TokenKind.IDENTIFIER, _TokenKind.STRING} or _sql_keyword(item[0], "default"):
+            return None
+        schemas.append(item[0].value)
+    return tuple(schemas)
+
+
+def _active_function_inventory(statements: list[_SqlStatement]) -> _ActiveRoutineInventory:
+    state = _SqlState()
+    transaction: _SqlState | None = None
+    savepoints: list[tuple[str, _SqlState]] = []
+    for statement in sorted(statements, key=lambda item: (item.path, item.line)):
+        tokens = list(statement.tokens)
+        if not tokens:
+            continue
+        if statement.scope != _SqlScope.SCRIPT:
+            state.observe_uncertain(tokens)
+            for event in statement.routine_facts:
+                state.apply_routine(event)
+            continue
+        command = tokens[0].value if not tokens[0].quoted else ""
+        if command == "begin" or _token_values(tokens, 0, 2) == ("start", "transaction"):
+            if transaction is None:
+                transaction = deepcopy(state)
+                savepoints = []
+            continue
+        if command == "savepoint" and transaction is not None and len(tokens) > 1:
+            savepoints.append((tokens[1].value, deepcopy(state)))
+            continue
+        if command in {"rollback", "abort", "commit", "end"}:
+            cursor = 1
+            if cursor < len(tokens) and tokens[cursor].value in {"work", "transaction"}:
+                cursor += 1
+            if command == "rollback" and cursor < len(tokens) and _sql_keyword(tokens[cursor], "to"):
+                cursor += 1
+                if cursor < len(tokens) and _sql_keyword(tokens[cursor], "savepoint"):
+                    cursor += 1
+                if cursor < len(tokens):
+                    matches = [index for index, (name, _) in enumerate(savepoints) if name == tokens[cursor].value]
+                    if matches:
+                        point = matches[-1]
+                        state = deepcopy(savepoints[point][1])
+                        savepoints = savepoints[:point + 1]
+                continue
+            if transaction is not None:
+                if command in {"rollback", "abort"}:
+                    state = transaction
+                else:
+                    state.search_path = state.session_search_path
+                    state.namespace_context = state.session_namespace_context
+                    state.type_context = state.session_type_context
+                transaction = None
+                savepoints = []
+                if _token_values(tokens, len(tokens) - 2, 2) == ("and", "chain"):
+                    transaction = deepcopy(state)
+            continue
+        if command == "release" and transaction is not None:
+            cursor = 2 if len(tokens) > 1 and _sql_keyword(tokens[1], "savepoint") else 1
+            if cursor < len(tokens):
+                matches = [index for index, (name, _) in enumerate(savepoints) if name == tokens[cursor].value]
+                if matches:
+                    savepoints = savepoints[:matches[-1]]
+            continue
+        if command == "set":
+            cursor = 1
+            local = cursor < len(tokens) and _sql_keyword(tokens[cursor], "local")
+            if cursor < len(tokens) and tokens[cursor].value in {"local", "session"}:
+                cursor += 1
+            if cursor < len(tokens) and tokens[cursor].value in {"search_path", "schema"}:
+                schema_form = tokens[cursor].value == "schema"
+                cursor += 1
+                if not schema_form and cursor < len(tokens) and tokens[cursor].value in {"=", "to"}:
+                    cursor += 1
+                state.set_search_path(
+                    _sql_search_path_value(tokens[cursor:]), local=local,
+                    in_transaction=transaction is not None,
+                )
+        elif command == "reset" and len(tokens) > 1 and tokens[1].value in {"search_path", "all"}:
+            state.set_search_path(None, local=False, in_transaction=transaction is not None)
+        elif command == "select":
+            for index, token in enumerate(tokens[:-2]):
+                if _sql_keyword(token, "set_config") and tokens[index + 1].value == "(" and tokens[index + 2].kind == _TokenKind.STRING and tokens[index + 2].value == "search_path":
+                    state.set_search_path(None, local=False, in_transaction=transaction is not None)
+        elif _token_values(tokens, 0, 2) == ("alter", "function"):
+            state.rename_routine(tokens)
+        state.observe_schema_and_types(tokens)
+        for event in statement.routine_facts:
+            state.apply_routine(event)
+    if state.unknown_changes:
+        state.incomplete_names.update(key[0][-1] for key in state.routines)
     return _ActiveRoutineInventory(
-        routines=tuple(sorted(active.values(), key=lambda item: (item.identity_key, item.fact.routine_signature.parameter_types, item.fact.path, item.fact.line))),
-        incomplete_names=frozenset(incomplete_names),
+        routines=tuple(sorted(state.routines.values(), key=lambda item: (
+            item.identity_key, item.fact.routine_signature.parameter_types if item.fact.routine_signature is not None else (),
+            item.fact.path, item.fact.line,
+        ))),
+        incomplete_names=frozenset(state.incomplete_names),
     )
 
 
 def _rpc_resolution_candidate(routine: _ActiveRoutine) -> RpcResolutionCandidate:
     signature = routine.fact.routine_signature
-    assert signature is not None
-    parameters = signature.input_parameters
+    parameters = signature.input_parameters if signature is not None else ()
     return RpcResolutionCandidate(
         path=routine.fact.path,
         line=routine.fact.line,
@@ -3091,10 +3575,16 @@ def _resolve_dart_rpc_invocations(
         name_candidates = tuple(
             routine
             for routine in inventory.routines
-            if (routine.identity_key == identity.key if len(identity.key) > 1 else routine.identity_key[-1] == identity.short_key)
+            if (
+                routine.identity_key == identity.key or (len(routine.identity_key) == 1 and routine.identity_key[-1] == identity.short_key)
+                if len(identity.key) > 1 else routine.identity_key[-1] == identity.short_key
+            )
         )
         candidate_records = tuple(_rpc_resolution_candidate(routine) for routine in name_candidates)
-        if not sql_lifecycle_complete or identity.short_key in inventory.incomplete_names:
+        if (
+            not sql_lifecycle_complete or identity.short_key in inventory.incomplete_names
+            or (len(identity.key) > 1 and any(len(routine.identity_key) == 1 for routine in name_candidates))
+        ):
             resolutions.append(
                 RpcResolution(
                     fact.fact_id,

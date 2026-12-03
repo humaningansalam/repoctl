@@ -458,15 +458,16 @@ def test_lifecycle_notes_preserve_plain_text_in_markdown(
         assert resolve_task(tmp_path, task_id).body == task.body
 
 
-def test_authored_frontmatter_keeps_unicode_inside_physical_lines(tmp_path: Path, capsys) -> None:
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_authored_frontmatter_keeps_unicode_inside_physical_lines(tmp_path: Path, capsys, newline: str) -> None:
     from tools.repoctl.cli import main
 
     path = tmp_path / "docs/tasks/authored.md"
     path.parent.mkdir(parents=True)
     owner = "alpha\u0085beta\u2028gamma\u2029delta<!-- literal -->"
-    owner_line = "owner: " + json.dumps(owner, ensure_ascii=False) + "\r\n"
-    body = "## Handoff\r\n\r\nPreserve this authored body.\r\n"
-    before = "---\r\nid: authored\r\nstatus: todo\r\n" + owner_line + "---\r\n" + body
+    owner_line = "owner: " + json.dumps(owner, ensure_ascii=False) + newline
+    body = f"## Handoff{newline}{newline}Preserve this authored body.{newline}"
+    before = f"---{newline}id: authored{newline}status: todo{newline}" + owner_line + "---" + newline + body
     path.write_bytes(before.encode("utf-8"))
     argv = ["--workspace-root", str(tmp_path), "task"]
 
@@ -549,3 +550,52 @@ def test_task_create_keeps_a_literal_closing_hash_in_its_generated_title(tmp_pat
     ]
     assert task.title == title
     assert headings == [title]
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_section_reads_preserve_authored_code_indentation(tmp_path: Path, capsys, newline: str) -> None:
+    from tools.repoctl.cli import main
+
+    content = "    python -m repair\n    next command\n\nKeep trailing spaces.  ".replace("\n", newline)
+    body = "## Handoff" + newline * 2 + content + newline * 2
+    task_id, path = task_fixture(tmp_path, body=body)
+    before = path.read_bytes()
+    argv = ["--workspace-root", str(tmp_path), "task"]
+    assert main([*argv, "show", task_id, "--section", "Handoff", "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)["data"]["body"]
+    assert shown == content
+    assert main([*argv, "resume", task_id, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["handoff"] == content
+    assert main([*argv, "show", task_id, "--section", "Handoff"]) == 0
+    assert capsys.readouterr().out == content
+    assert path.read_bytes() == before
+
+
+def test_multiline_lifecycle_note_keeps_indented_paragraphs_literal(tmp_path: Path, capsys) -> None:
+    from markdown_it import MarkdownIt
+    from tools.repoctl.cli import main
+
+    paragraphs = [
+        "First line.",
+        r"    literal `brackets` and \path &amp;",
+        "\t<not markup>",
+        "Last line.",
+    ]
+    message = "\n\n".join(paragraphs)
+    task_id, path = task_fixture(tmp_path, body="## Handoff\n\nKeep authored context.\n")
+    argv = ["--workspace-root", str(tmp_path), "task"]
+    assert main([*argv, "block", task_id, "--reason", message, "--json"]) == 0
+    capsys.readouterr()
+    assert main([*argv, "show", task_id, "--section", "Execution Log", "--json"]) == 0
+    tokens = MarkdownIt("commonmark").parse(json.loads(capsys.readouterr().out)["data"]["body"])
+    assert not any(token.type in {"code_block", "fence", "html_block"} for token in tokens)
+    actual = [
+        "".join(child.content for child in token.children or [] if child.type == "text")
+        for token in tokens if token.type == "inline"
+    ]
+    assert actual[0].endswith(": " + paragraphs[0])
+    assert actual[1:] == paragraphs[1:]
+    assert main([*argv, "resume", task_id, "--json"]) == 0
+    resumed = json.loads(capsys.readouterr().out)["data"]
+    assert resumed["blocked_reason"] == message
+    assert resumed["handoff"] == "Keep authored context."

@@ -3,3 +3,4 @@
 __pycache__/
 *.pyc
 .repoctl-state/
+tools/repoctl/providers/.dart_tool/

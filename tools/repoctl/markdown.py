@@ -12,7 +12,7 @@ from markdown_it.rules_inline import html_inline
 from markdown_it.rules_inline.state_inline import StateInline
 from markdown_it.token import Token
 
-from .io import RepoctlError
+from .io import RepoctlError, source_lines
 
 
 def _record_comment_source(state: StateInline, silent: bool) -> bool:
@@ -28,8 +28,8 @@ _MARKDOWN = MarkdownIt("commonmark")
 _MARKDOWN.inline.ruler.at("html_inline", _record_comment_source)
 
 
-def serialize_plain_text(text: str) -> str:
-    """Represent plain text without introducing Markdown structure."""
+def escape_inline_text(text: str) -> str:
+    """Escape punctuation for a plain-text Markdown inline."""
     # Every ASCII punctuation character is backslash-escapable in CommonMark.
     return "".join("\\" + character if character in string.punctuation else character for character in text)
 
@@ -48,10 +48,16 @@ def inline_plain_text(source: str) -> str:
     return contents(_MARKDOWN.parseInline(source)[0].children or [])
 
 
-def source_lines(text: str) -> list[str]:
-    """Split only physical source lines, retaining each line ending."""
-    offsets = _source_line_offsets(text)
-    return [text[start:end] for start, end in zip(offsets, offsets[1:])]
+def plain_text_block(text: str) -> str:
+    """Encode plain-text paragraphs without introducing indented code blocks."""
+    result: list[str] = []
+    for line in source_lines(text):
+        indentation = line[:len(line) - len(line.lstrip(" \t"))]
+        content = line[len(indentation):]
+        if content.rstrip("\r\n"):
+            indentation = "".join(f"&#{ord(character)};" for character in indentation)
+        result.append(indentation + escape_inline_text(content))
+    return "".join(result)
 
 
 def _heading_label(inline: Token) -> str:
@@ -73,10 +79,10 @@ class SectionRange:
 
 
 def _frontmatter_bounds(text: str) -> tuple[int, int] | None:
-    opening = re.match(r"\A---\r?\n", text)
+    opening = re.match(r"\A---(?:\r\n?|\n)", text)
     if opening is None:
         return None
-    closing = re.search(r"^---(?:\r?\n|$)", text[opening.end():], re.MULTILINE)
+    closing = re.search(r"(?:\A|(?<=[\r\n]))---(?:\r\n?|\n|$)", text[opening.end():])
     if closing is None:
         raise RepoctlError("frontmatter closing delimiter missing", code="invalid_frontmatter")
     return opening.end(), opening.end() + closing.end()
@@ -120,7 +126,8 @@ def replace_frontmatter_line(text: str, key: str, value: str | None) -> str:
     """Set or remove one scalar field while preserving unrelated source text."""
     parse_frontmatter(text)
     bounds = _frontmatter_bounds(text)
-    newline = "\r\n" if "\r\n" in text else "\n"
+    newline_match = re.search(r"\r\n?|\n", text)
+    newline = newline_match.group() if newline_match else "\n"
     if bounds is None:
         if value is None:
             return text
@@ -143,9 +150,9 @@ def replace_frontmatter_line(text: str, key: str, value: str | None) -> str:
 
 def _source_line_offsets(text: str) -> list[int]:
     """Map CommonMark line numbers to offsets without normalizing source text."""
-    offsets = [0, *(match.end() for match in re.finditer(r"\r\n?|\n", text))]
-    if offsets[-1] != len(text):
-        offsets.append(len(text))
+    offsets = [0]
+    for line in source_lines(text):
+        offsets.append(offsets[-1] + len(line))
     return offsets
 
 
@@ -161,7 +168,7 @@ def _document_ranges(text: str) -> tuple[list[tuple[str, int, int]], list[tuple[
         start, end = (offsets[line] for line in token.map)
         if token.type == "heading_open" and token.tag == "h2" and token.level == 0:
             headings.append(("## " + _heading_label(tokens[index + 1]), start, end))
-        elif token.type == "list_item_open" and token.level == 1:
+        elif token.type == "list_item_open" and token.level == 1 and token.markup in {"-", "+", "*"}:
             items.append((start, end))
     return headings, items
 
@@ -174,8 +181,8 @@ def section_ranges(text: str) -> list[SectionRange]:
     ]
 
 
-def list_item_ranges(text: str) -> list[tuple[int, int]]:
-    """Return source ranges for document-level list items and their contents."""
+def bullet_item_ranges(text: str) -> list[tuple[int, int]]:
+    """Return source ranges for document-level bullet items and their contents."""
     _headings, items = _document_ranges(text)
     return items
 
@@ -188,6 +195,18 @@ def find_section(text: str, heading: str) -> SectionRange:
     if len(matches) > 1:
         raise RepoctlError(f"duplicate section: {wanted}", code="duplicate_section")
     return matches[0]
+
+
+def section_body(text: str, heading: str) -> str:
+    """Read authored section content without stripping meaningful indentation."""
+    section = find_section(text, heading)
+    lines = source_lines(text[section.body_start:section.end])
+    start, end = 0, len(lines)
+    while start < end and not lines[start].strip(" \t\r\n"):
+        start += 1
+    while end > start and not lines[end - 1].strip(" \t\r\n"):
+        end -= 1
+    return "".join(lines[start:end]).rstrip("\r\n")
 
 
 def has_section(text: str, heading: str) -> bool:

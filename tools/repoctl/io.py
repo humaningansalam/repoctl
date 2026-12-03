@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import stat
 import time
 import uuid
@@ -108,6 +109,18 @@ def repoctl_lock(root: Path, *, resource: str = "documents", timeout: float = 30
             yield
         finally:
             release(handle)
+
+
+def source_lines(text: str) -> list[str]:
+    """Split CR, LF and CRLF source lines, retaining their line endings."""
+    lines: list[str] = []
+    start = 0
+    for ending in re.finditer(r"\r\n?|\n", text):
+        lines.append(text[start:ending.end()])
+        start = ending.end()
+    if start < len(text):
+        lines.append(text[start:])
+    return lines
 
 
 def atomic_write(path: Path, text: str) -> None:

@@ -304,11 +304,10 @@ def repo_file_state_records(
     target: RepoTarget | None = None,
     previous: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], RepoGitState]:
-    """Return content identities without rereading clean tracked files.
+    """Return content identities from the working tree.
 
-    Git object IDs identify clean tracked files. Dirty and untracked files use a
-    stat probe to reuse the previous content digest when their working-tree
-    state has not changed.
+    Reuse a previous content digest only when the working-tree stat probe and
+    tracking state are unchanged.
     """
     selected = _target(root, target)
     state = repo_git_state(root, selected)
@@ -340,15 +339,6 @@ def repo_file_state_records(
     for path in sorted({normalized for value in paths if (normalized := normalize_repo_path(value))}):
         index = index_records.get(path, {})
         path_changes = sorted(changes_by_path.get(path, []), key=lambda item: (item.get("change", ""), item.get("old_path", "")))
-        if index and not path_changes:
-            records[path] = {
-                "path": path,
-                "source": "git_index",
-                "mode": index.get("mode", ""),
-                "object": index.get("object", ""),
-            }
-            continue
-
         try:
             file_stat = _stat_probe(repo / path)
         except OSError as exc:

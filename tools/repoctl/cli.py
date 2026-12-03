@@ -128,16 +128,15 @@ def cmd_task_list(args: argparse.Namespace) -> int:
 
 
 def cmd_task_show(args: argparse.Namespace) -> int:
-    from .markdown import find_section
+    from .markdown import section_body
     from .tasks import resolve_task
     task = resolve_task(_root(args), args.task_id)
     data = _task_data(task, full=not args.summary)
     text = _task_row(task) if args.summary else task.body
     if args.section:
-        section = find_section(task.body, args.section)
-        text = task.body[section.body_start:section.end].strip()
+        text = section_body(task.body, args.section)
         data = {"task": _task_data(task), "section": args.section, "body": text}
-    return _emit(args, data, text=text)
+    return _emit(args, data, text=text, verbatim=bool(args.section) or not args.summary)
 
 
 def cmd_task_resume(args: argparse.Namespace) -> int:

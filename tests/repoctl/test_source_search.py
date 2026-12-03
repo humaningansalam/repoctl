@@ -5,6 +5,8 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
+import pytest
+
 from tools.repoctl import source_index
 from tools.repoctl.repositories import RepoTarget
 from tools.repoctl.source_index import materialize_source_index, source_index_path
@@ -254,3 +256,20 @@ def test_corrupt_index_falls_back_without_rewriting_it(tmp_path: Path) -> None:
     assert data["results"][0]["path"] == "repos/app.py"
     assert [problem.code for problem in problems] == ["source_index_unavailable"]
     assert database.read_bytes() == b"invalid sqlite"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_search_snippet_preserves_physical_source_lines(tmp_path: Path, newline: str) -> None:
+    target = _repository(tmp_path)
+    text = "First\u2028needle\u2029still\u0085same\vsource\fline" + newline + "Second" + newline
+    path = tmp_path / "repos/physical.txt"
+    path.write_bytes(text.encode("utf-8"))
+    for indexed in (False, True):
+        if indexed:
+            materialize_source_index(tmp_path, target=target)
+        data, problems = search_sources(tmp_path, target=target, query="needle", limit=1)
+        assert problems == []
+        result = data["results"][0]
+        assert (result["line_start"], result["line_end"]) == (1, 2)
+        assert result["snippet"] == text.removesuffix(newline)
+        assert result["content_sha256"] == "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()

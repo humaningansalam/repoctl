@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .io import Problem
+from .io import Problem, source_lines
 from .repositories import RepoTarget
 from .source_index import (
     collect_source_files, file_signature, first_token_span, open_source_index,
@@ -52,7 +52,8 @@ def _clip_line(line: str, match: tuple[int, int]) -> str:
 
 
 def _snippet(text: str, terms: set[str], query: str, identifier: re.Pattern[str] | None) -> tuple[int, int, str]:
-    lines = text.splitlines()
+    source = source_lines(text)
+    lines = [line.rstrip("\r\n") for line in source]
     if not lines:
         return 1, 1, ""
     folded = query.casefold()
@@ -63,12 +64,14 @@ def _snippet(text: str, terms: set[str], query: str, identifier: re.Pattern[str]
     )
     best = -max(matches)[-1]
     start, end = max(0, best - 2), min(len(lines), best + 3)
-    preview = lines[start:end]
-    for offset, line in enumerate(preview):
+    preview = source[start:end]
+    for offset, line in enumerate(lines[start:end]):
         if len(line) > _SNIPPET_LINE_LIMIT:
             match = _match_span(line, terms, folded, identifier) if start + offset == best else (0, 0)
-            preview[offset] = _clip_line(line, match)
-    return start + 1, end, "\n".join(preview)
+            ending = preview[offset][len(line):]
+            preview[offset] = _clip_line(line, match) + ending
+    preview[-1] = preview[-1].rstrip("\r\n")
+    return start + 1, end, "".join(preview)
 
 
 def _search(

@@ -248,6 +248,16 @@ def test_symbol_workflow_distinguishes_failed_analysis_from_missing_symbols(tmp_
     assert data["data"]["result"]["completeness"]["skipped_sources"] == []
 
 
+def test_symbol_fallback_uses_physical_source_lines(tmp_path) -> None:
+    _write(tmp_path, "probe.go", "package demo\r\n// prose\u2028same physical line\n// boundaryProbe\n")
+    result = _query(
+        tmp_path, _snapshot(["probe.go"]), symbol="boundaryProbe", in_file="probe.go",
+    )
+    candidate = result["stages"]["implementation"][0]
+    assert candidate["relation"] == "candidate"
+    assert candidate["line"] == 3
+
+
 def test_symbol_workflow_reports_unsupported_analysis(tmp_path) -> None:
     repo, snapshot = _build(tmp_path, {"script.sh": "#!/bin/sh\necho ready\n"})
     result = _query(repo, snapshot, symbol="absent", in_file="script.sh")

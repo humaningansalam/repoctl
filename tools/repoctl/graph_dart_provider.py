@@ -29,14 +29,6 @@ from .repositories import RepoTarget
 
 
 PROVIDER = "dart_analyzer"
-HELPER_PUBSPEC = """name: repoctl_dart_analyzer_helper
-publish_to: none
-environment:
-  sdk: '>=3.6.0 <4.0.0'
-dependencies:
-  analyzer: 8.2.0
-  path: '>=1.9.0 <2.0.0'
-"""
 
 
 def _dart_executable() -> tuple[str, str]:
@@ -62,19 +54,23 @@ def _dart_sdk_path(dart: str) -> str:
 
 def _helper_package(root: Path, dart: str) -> tuple[Path | None, str]:
     package_root = root / ".repoctl-state/graph-tools/dart-analyzer"
-    pubspec = package_root / "pubspec.yaml"
+    provider_root = Path(__file__).with_name("providers")
     try:
-        current = pubspec.read_text(encoding="utf-8")
-    except OSError:
-        current = ""
-    if current != HELPER_PUBSPEC:
-        atomic_write(pubspec, HELPER_PUBSPEC)
+        for name in ("pubspec.yaml", "pubspec.lock"):
+            expected = (provider_root / name).read_text(encoding="utf-8")
+            destination = package_root / name
+            try:
+                current = destination.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                current = None
+            if current != expected:
+                atomic_write(destination, expected)
+    except OSError as exc:
+        return None, str(exc)
     package_config = package_root / ".dart_tool/package_config.json"
-    if package_config.is_file() and current == HELPER_PUBSPEC:
-        return package_config, ""
     try:
         completed = subprocess.run(
-            [dart, "pub", "get", "--offline"],
+            [dart, "pub", "get", "--offline", "--enforce-lockfile"],
             cwd=package_root,
             text=True,
             capture_output=True,
@@ -88,17 +84,15 @@ def _helper_package(root: Path, dart: str) -> tuple[Path | None, str]:
     return package_config, ""
 
 
-def _helper_executable(root: Path, dart: str) -> tuple[Path | None, str]:
-    package_config, error = _helper_package(root, dart)
-    if package_config is None:
-        return None, error
+def _helper_executable(package_config: Path, dart: str) -> tuple[Path | None, str]:
     source = Path(__file__).with_name("providers") / "dart_semantics.dart"
+    package_root = package_config.parent.parent
     try:
         source_bytes = source.read_bytes()
+        dependencies = (package_root / "pubspec.yaml").read_bytes() + (package_root / "pubspec.lock").read_bytes()
     except OSError as exc:
         return None, str(exc)
-    digest = hashlib.sha256(HELPER_PUBSPEC.encode("utf-8") + source_bytes).hexdigest()
-    package_root = package_config.parent.parent
+    digest = hashlib.sha256(dependencies + source_bytes).hexdigest()
     executable = package_root / "dart_semantics"
     digest_path = package_root / "dart_semantics.sha256"
     try:
@@ -283,9 +277,12 @@ def build_dart_semantics(
     dart, dart_source = _dart_executable()
     if not dart:
         return _unavailable(selected, code="dart_provider_unavailable", message="the Dart SDK is not available")
-    helper, helper_error = _helper_executable(root, dart)
+    package_config, package_error = _helper_package(root, dart)
+    if package_config is None:
+        return _unavailable(selected, code="dart_provider_unavailable", message=f"Dart analyzer dependencies are unavailable offline: {package_error}")
+    helper, helper_error = _helper_executable(package_config, dart)
     if helper is None:
-        return _unavailable(selected, code="dart_provider_unavailable", message=f"package:analyzer helper is unavailable offline: {helper_error}")
+        return _unavailable(selected, code="dart_provider_failed", message=f"Dart analyzer helper compilation failed: {helper_error}")
 
     try:
         completed = subprocess.run(

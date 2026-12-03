@@ -20,7 +20,7 @@ Successful commands exit with status 0. A result containing problems exits with 
 
 With `"debug_mode": true` in the workspace's `docs/repoctl.json`, commands that reach execution append their name, duration, exit status and diagnostic codes to `docs/tasks/.repoctl-state/debug/events.jsonl`. Task selection and source or Knowledge queries also record their outcome and up to 32 returned paths. Search text, snippets and Task prose stay out of the journal.
 
-`debug summary --json` reads this journal, including existing v1 and v2 events. It reports capture status, retained dates, counts by command and invalid entries. The journal rotates at 8 MiB. A missing or false setting disables writes. The summary is read-only.
+`debug summary --json` reads the journal. It reports capture status, retained dates, counts by command and invalid entries. The journal rotates at 8 MiB. A missing or false setting disables writes. The summary is read-only.
 
 ## Task results
 
@@ -38,7 +38,7 @@ Task identity includes `id`, `title`, `status`, `path`, `repo_id` and `parent`. 
 | `task resume` | The single live Task, or `task: null` and a `candidates` list |
 | `task create`, `start`, `block`, `finish`, `cancel` | `task_id`, resulting `path` and `status` |
 
-For a selected Task, compact `task resume --json` lists the uniquely named level-two document sections in document order, omitting the Handoff when its text is already returned. CommonMark identifies block boundaries; headings inside lists, code or HTML are not document sections. Read an entry with `task show <ID> --section <HEADING>`. Use `task resume <ID> --full` to read the whole Markdown document, including frontmatter and repeated sections. With repeated Handoff sections, `--full` returns the complete body, sets `handoff` to `null` and includes a `duplicate_section` warning instead of selecting one section.
+For a selected Task, compact `task resume --json` lists the uniquely named level-two document sections in document order, omitting the Handoff when its text is already returned. CommonMark identifies block boundaries; headings inside lists, code or HTML are not document sections. Read an entry with `task show <ID> --section <HEADING>`. Section reads omit surrounding blank lines and preserve content indentation and trailing spaces. Use `task resume <ID> --full` to read the whole Markdown document, including frontmatter and repeated sections. With repeated Handoff sections, `--full` returns the complete body, sets `handoff` to `null` and includes a `duplicate_section` warning instead of selecting one section.
 
 Task statuses are `todo`, `doing`, `blocked`, `done` and `canceled`. Finishing and canceling update the selected document in place. Task selection reads `docs/tasks/` and `docs/archive/tasks/`; location does not determine status. Parent and dependency fields describe relationships; each Task changes status independently.
 
@@ -46,7 +46,7 @@ Task statuses are `todo`, `doing`, `blocked`, `done` and `canceled`. Finishing a
 
 ## Backlog results
 
-`backlog list` returns `items`; `add`, `show` and `remove` return `item`. Each item includes its ID, plain-text `title`, Markdown `raw` and source line range. `--body-file` supplies authored Markdown; its whitespace is retained inside the list item. Addition returns the item at the new insertion position.
+`backlog list` returns `items`; `add`, `show` and `remove` return `item`. Each item includes its ID, plain-text `title`, Markdown `raw` and source line range. Lists accept CommonMark `-`, `+` and `*` bullet markers. `--body-file` supplies authored Markdown; its whitespace is retained inside the list item. Addition returns the item at the new insertion position.
 
 Task and Backlog edits compare the original contents immediately before publishing. A detected change leaves the current document untouched and returns an error. Replacing an existing document preserves its file permissions.
 

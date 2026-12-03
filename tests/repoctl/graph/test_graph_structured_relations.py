@@ -737,6 +737,7 @@ def test_client_rpc_type_identity_handles_aliases_and_quoted_names(
 ) -> None:
     repo, command = _rpc_cli_fixture(tmp_path, monkeypatch, capsys)
     (repo / "sql/001.sql").write_text(
+        "SET search_path = public;\n"
         'CREATE TYPE public."integer" AS ENUM (\'value\');\n'
         'CREATE TYPE public."INT4" AS ENUM (\'value\');\n'
         "CREATE TYPE public.int4 AS ENUM ('value');\n"
@@ -786,6 +787,7 @@ def test_client_rpc_catalog_name_resolution_respects_observed_search_path(
 ) -> None:
     repo, command = _rpc_cli_fixture(tmp_path, monkeypatch, capsys)
     (repo / "sql/001.sql").write_text(
+        "SET search_path = public;\n"
         "CREATE SCHEMA custom;\n"
         "CREATE TYPE custom.int4 AS ENUM ('value');\n"
         "CREATE FUNCTION public.reconcile(id integer) RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n",
@@ -804,3 +806,263 @@ def test_client_rpc_catalog_name_resolution_respects_observed_search_path(
     assert [path["to"]["path"] for path in _rpc_cli_paths(command("graph", "query", "--file", "client.py"))] == expected
     assert command("graph", "build")["materialization"]["status"] == "reused"
     assert [path["to"]["path"] for path in _rpc_cli_paths(command("graph", "query", "--file", "client.py"))] == expected
+
+
+@pytest.mark.parametrize(
+    "sources, calls, expected",
+    [
+        (
+            {"001.sql": "BEGIN; CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$; ROLLBACK;"},
+            ("reconcile",), (),
+        ),
+        (
+            {"001.sql": "CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "BEGIN; DROP FUNCTION public.reconcile(integer); ROLLBACK;"},
+            ("reconcile",), (("sql/001.sql", "reconcile"),),
+        ),
+        (
+            {"001.sql": "CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "BEGIN; SAVEPOINT keep; DROP FUNCTION public.reconcile(integer); ROLLBACK TO SAVEPOINT keep; COMMIT;"},
+            ("reconcile",), (("sql/001.sql", "reconcile"),),
+        ),
+        (
+            {"001.sql": "CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "BEGIN; SAVEPOINT keep; DROP FUNCTION public.reconcile(integer); RELEASE SAVEPOINT keep; COMMIT;"},
+            ("reconcile",), (),
+        ),
+        (
+            {"001.sql": 'SET search_path = public; CREATE FUNCTION reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;',
+             "002.sql": "CREATE SCHEMA audit; DROP FUNCTION IF EXISTS audit.reconcile(integer);"},
+            ("reconcile",), (("sql/001.sql", "reconcile"),),
+        ),
+        (
+            {"001.sql": "CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "ALTER FUNCTION public.reconcile(integer) RENAME TO retired_reconcile;"},
+            ("reconcile", "retired_reconcile"), (("sql/001.sql", "retired_reconcile"),),
+        ),
+        (
+            {"001.sql": "CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "CREATE SCHEMA audit; ALTER FUNCTION public.reconcile(integer) SET SCHEMA audit; DROP FUNCTION IF EXISTS public.reconcile(integer);"},
+            ("reconcile",), (("sql/001.sql", "reconcile"),),
+        ),
+        (
+            {"001.sql": "CREATE SCHEMA audit; CREATE FUNCTION audit.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "ALTER SCHEMA audit RENAME TO archived; DROP FUNCTION IF EXISTS audit.reconcile(integer);"},
+            ("reconcile",), (("sql/001.sql", "reconcile"),),
+        ),
+        (
+            {"001.sql": "CREATE SCHEMA audit; CREATE FUNCTION audit.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "DROP SCHEMA audit CASCADE;"},
+            ("reconcile",), (),
+        ),
+        (
+            {"001.sql": 'SET search_path = public; CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;',
+             "002.sql": "BEGIN; CREATE SCHEMA custom; CREATE TYPE custom.int4 AS ENUM ('value'); SET search_path = custom, pg_catalog; CREATE FUNCTION public.reconcile(id int4) RETURNS integer LANGUAGE sql AS $$ SELECT 1; $$; ROLLBACK;",
+             "003.sql": "CREATE OR REPLACE FUNCTION public.reconcile(id int4) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;"},
+            ("reconcile",), (("sql/003.sql", "reconcile"),),
+        ),
+        (
+            {"001.sql": 'SET search_path = public; CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;',
+             "002.sql": "BEGIN; SAVEPOINT keep; CREATE SCHEMA custom; CREATE TYPE custom.int4 AS ENUM ('value'); SET search_path = custom, pg_catalog; CREATE FUNCTION public.reconcile(id int4) RETURNS integer LANGUAGE sql AS $$ SELECT 1; $$; ROLLBACK TO keep; COMMIT;",
+             "003.sql": "CREATE OR REPLACE FUNCTION public.reconcile(id int4) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;"},
+            ("reconcile",), (("sql/003.sql", "reconcile"),),
+        ),
+        (
+            {"001.sql": "CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "DO $$ BEGIN EXECUTE 'DROP FUNCTION public.reconcile(integer)'; END $$;"},
+            ("reconcile",), (),
+        ),
+
+        (
+            {"001.sql": 'SET search_path = public; CREATE FUNCTION pg_catalog.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;',
+             "002.sql": "DROP FUNCTION reconcile(integer);",
+             "003.sql": "CREATE FUNCTION pg_catalog.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id + 1; $$;"},
+            ("reconcile",), (("sql/003.sql", "reconcile"),),
+        ),
+        (
+            {"001.sql": "SET search_path = public; CREATE TYPE public.item AS ENUM ('value'); CREATE FUNCTION public.reconcile(id public.item) RETURNS integer LANGUAGE sql AS $$ SELECT 1; $$;",
+             "002.sql": "CREATE OR REPLACE FUNCTION public.reconcile(id item) RETURNS integer LANGUAGE sql AS $$ SELECT 2; $$;"},
+            ("reconcile",), (("sql/002.sql", "reconcile"),),
+        ),
+        (
+            {"001.sql": 'SET search_path = public; CREATE SCHEMA custom; CREATE FUNCTION public.reconcile(id opaque) RETURNS integer LANGUAGE sql AS $$ SELECT 1; $$;',
+             "002.sql": "SET search_path = custom; CREATE OR REPLACE FUNCTION public.reconcile(id opaque) RETURNS integer LANGUAGE sql AS $$ SELECT 2; $$;"},
+            ("reconcile",), (),
+        ),
+        (
+            {"001.sql": "CREATE FUNCTION reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;"},
+            ("reconcile",), (("sql/001.sql", "reconcile"),),
+        ),
+        (
+            {"001.sql": "CREATE FUNCTION reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "DROP FUNCTION reconcile(integer);"},
+            ("reconcile",), (),
+        ),
+        (
+            {"001.sql": "CREATE FUNCTION reconcile(id opaque) RETURNS integer LANGUAGE sql AS $$ SELECT 1; $$;",
+             "002.sql": "CREATE OR REPLACE FUNCTION reconcile(id opaque) RETURNS integer LANGUAGE sql AS $$ SELECT 2; $$;"},
+            ("reconcile",), (("sql/002.sql", "reconcile"),),
+        ),
+        (
+            {"001.sql": "CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "DO $$ BEGIN ALTER FUNCTION public.reconcile(integer) RENAME TO retired_reconcile; END $$;"},
+            ("reconcile",), (),
+        ),
+        (
+            {"001.sql": "CREATE SCHEMA audit; CREATE FUNCTION audit.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "DO $$ BEGIN DROP SCHEMA audit CASCADE; END $$;"},
+            ("reconcile",), (),
+        ),
+        (
+            {"001.sql": "CREATE TYPE public.item AS ENUM ('value'); CREATE FUNCTION public.reconcile(id public.item[]) RETURNS integer LANGUAGE sql AS $$ SELECT 1; $$;",
+             "002.sql": "DROP FUNCTION IF EXISTS public.reconcile(public._item);"},
+            ("reconcile",), (),
+        ),
+        (
+            {"001.sql": "CREATE SCHEMA audit; DROP SCHEMA audit CASCADE; CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "DROP SCHEMA IF EXISTS audit CASCADE;"},
+            ("reconcile",), (("sql/001.sql", "reconcile"),),
+        ),
+        (
+            {"001.sql": "SET search_path = custom, pg_catalog; CREATE FUNCTION custom.helper() RETURNS integer LANGUAGE sql AS $$ SELECT 1; $$; CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "CREATE OR REPLACE FUNCTION public.reconcile(id int4) RETURNS integer LANGUAGE sql AS $$ SELECT 2; $$;"},
+            ("reconcile",), (),
+        ),
+        (
+            {"001.sql": "CREATE FUNCTION reconcile(id opaque) RETURNS integer LANGUAGE sql AS $$ SELECT 1; $$;",
+             "002.sql": "CREATE SCHEMA audit; CREATE OR REPLACE FUNCTION reconcile(id opaque) RETURNS integer LANGUAGE sql AS $$ SELECT 2; $$;"},
+            ("reconcile",), (),
+        ),
+        (
+            {"001.sql": "CREATE SCHEMA first; CREATE SCHEMA second; SET search_path = first, second, pg_catalog; CREATE TYPE first.item AS ENUM ('value'); DROP TYPE first.item; CREATE TYPE second.item AS ENUM ('value'); CREATE FUNCTION public.reconcile(id item) RETURNS integer LANGUAGE sql AS $$ SELECT 1; $$;",
+             "002.sql": "DROP FUNCTION IF EXISTS public.reconcile(second.item);"},
+            ("reconcile",), (),
+        ),
+        (
+            {"001.sql": "CREATE TYPE public.item AS ENUM ('value'); DROP TYPE public.item; CREATE FUNCTION public.reconcile(id integer) RETURNS integer LANGUAGE sql AS $$ SELECT id; $$;",
+             "002.sql": "DROP TYPE IF EXISTS public.item CASCADE;"},
+            ("reconcile",), (("sql/001.sql", "reconcile"),),
+        ),
+        (
+            {"001.sql": "CREATE FUNCTION public.reconcile(id bigint, note text DEFAULT '') RETURNS void LANGUAGE sql AS $$ SELECT 1; $$; CREATE SCHEMA private;",
+             "002.sql": "CREATE OR REPLACE FUNCTION public.reconcile(id bigint, note text DEFAULT '') RETURNS void LANGUAGE sql AS $$ SELECT 2; $$;"},
+            ("reconcile",), (("sql/002.sql", "reconcile"),),
+        ),
+    ],
+    ids=[
+        "rollback_create", "rollback_drop", "rollback_savepoint", "release_commit",
+        "namespace_at_definition", "rename_function", "move_function",
+        "rename_schema", "drop_schema", "rollback_all_context",
+        "savepoint_all_context", "dynamic_ddl_uncertainty",
+        "catalog_lookup", "declared_type_lookup", "unknown_type_lookup",
+        "unqualified_create", "unqualified_drop", "unqualified_replace",
+        "executed_rename", "executed_schema_drop", "user_array_identity", "absent_schema_noop",
+        "unobserved_type_in_known_schema", "catalog_changes_unbound_context", "type_drop_updates_lookup",
+        "absent_type_noop", "empty_schema_preserves_type_binding",
+    ],
+)
+def test_client_rpc_ownership_follows_source_state(
+    tmp_path: Path, monkeypatch, capsys, sources: dict[str, str],
+    calls: tuple[str, ...], expected: tuple[tuple[str, str], ...],
+) -> None:
+    repo, command = _rpc_cli_fixture(tmp_path, monkeypatch, capsys)
+    (repo / "client.py").write_text(
+        "from supabase import create_client\nclient = create_client('url', 'key')\n"
+        + "".join(f"client.rpc({name!r}, {{'id': 1}})\n" for name in calls),
+        encoding="utf-8",
+    )
+    for name, source in sources.items():
+        (repo / "sql" / name).write_text(source + "\n", encoding="utf-8")
+
+    def owners() -> set[tuple[str, str]]:
+        return {
+            (path["to"]["path"], relation["reference"])
+            for path in _rpc_cli_paths(command("graph", "query", "--file", "client.py"))
+            for relation in path["source"]["facts"]["relations"]
+            if relation["relation"] == "sql_rpc_dependency"
+        }
+
+    command("graph", "build")
+    assert owners() == set(expected)
+    assert command("graph", "build")["materialization"]["status"] == "reused"
+    assert owners() == set(expected)
+
+
+def test_structured_relations_preserve_physical_source_lines(tmp_path: Path, capsys) -> None:
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    sources = {
+        "tool.py": "print('used')\n",
+        "phantom.py": "print('unused')\n",
+        "run.sh": "#!/bin/sh\n# example\u2028python3 phantom.py\npython3 tool.py\n",
+        "Dockerfile": "FROM scratch\n# example\u2028COPY phantom.py /phantom.py\nCOPY tool.py /tool.py\n",
+        "build.sh": "#!/bin/sh\ndocker build -f Dockerfile .\n",
+        "service.env": "EXAMPLE=value\n",
+        "compose.yml": (
+            "# documentation\u2028still the same comment\nservices:\n"
+            "  demo:\n    image: alpine\n    env_file: service.env\n"
+        ),
+        ".github/workflows/check.yml": (
+            "name: Check\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
+            "    steps:\n      - run: |\n          echo ready\n          python3 tool.py\n"
+        ),
+    }
+    workflow_header = (
+        "name: Check\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+    )
+    for name, run in {
+        "folded": "      - run: >\n          echo ready;\n          python3 tool.py\n",
+        "blank": "      - run: >\n          # documentation\n\n          python3 tool.py\n",
+        "indented": "      - run: >\n          # documentation\n            python3 tool.py\n",
+        "quoted": '      - run: "echo ready;\\npython3 tool.py"\n',
+    }.items():
+        sources[f".github/workflows/{name}.yml"] = workflow_header + run
+    sources["continued.sh"] = "#!/bin/sh\necho ready; \\\npython3 tool.py\n"
+    sources["quoted.sh"] = "#!/bin/sh\nprintf '%s' 'example; python3 phantom.py'\npython3 tool.py\n"
+    for name, text in sources.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+    prefix = ["--workspace-root", str(tmp_path)]
+    assert main([*prefix, "graph", "build", "--repo-id", "main", "--json"]) == 0
+    build = json.loads(capsys.readouterr().out)["data"]
+    assert build["summary"]["completeness"]["provider_coverage"]["structured_relations"]["failed_paths"] == []
+    for source, target, line in (
+        ("run.sh", "tool.py", 3),
+        ("Dockerfile", "tool.py", 3),
+        ("compose.yml", "service.env", 5),
+        (".github/workflows/check.yml", "tool.py", 9),
+        (".github/workflows/folded.yml", "tool.py", 9),
+        (".github/workflows/blank.yml", "tool.py", 10),
+        (".github/workflows/indented.yml", "tool.py", 9),
+        (".github/workflows/quoted.yml", "tool.py", 7),
+        ("continued.sh", "tool.py", 3),
+        ("quoted.sh", "tool.py", 3),
+    ):
+        assert main([*prefix, "graph", "query", "--repo-id", "main", "--file", source, "--json"]) == 0
+        result = json.loads(capsys.readouterr().out)["data"]["result"]
+        references = {
+            unquote(edge["to"].removeprefix("repo:main:file:")): [
+                evidence["line"] for evidence in edge["facts"]["relations"]
+            ]
+            for edge in result["edges"]
+            if edge["kind"] == "USES_FILE"
+            and unquote(edge["from"].removeprefix("repo:main:file:")) == source
+        }
+        assert references == {target: [line]}
+
+
+@pytest.mark.parametrize(("header", "body", "expected"), [
+    (">", "  echo ready;  \n    python3 tool.py\n\n  echo done\n",
+     "echo ready;  \n  python3 tool.py\n\necho done\n"),
+    (">-", "  echo ready;\n  python3 tool.py\n\n", "echo ready; python3 tool.py"),
+    (">+", "  echo ready;\n  python3 tool.py\n\n", "echo ready; python3 tool.py\n\n"),
+    ("|", "  echo ready;\n  python3 tool.py\n\n", "echo ready;\npython3 tool.py\n"),
+])
+def test_yaml_block_scalar_preserves_content(header: str, body: str, expected: str) -> None:
+    from tools.repoctl.graph_structured_relations import _parse_yaml
+
+    parsed = _parse_yaml(f"run: {header}\n{body}")
+    assert parsed.value is not None
+    assert parsed.value.mapping["run"].scalar == expected

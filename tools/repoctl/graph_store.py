@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import stat
+import sys
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from fnmatch import fnmatch
@@ -244,18 +246,104 @@ def _config_records(
     return sorted(records, key=lambda item: str(item.get("path") or ""))
 
 
+def _tool_file_identity(path: Path | None) -> dict[str, object] | None:
+    if path is None:
+        return None
+    resolved = path.resolve()
+    try:
+        info = resolved.stat()
+    except OSError as exc:
+        return {"path": resolved.as_posix(), "unavailable": type(exc).__name__}
+    return {
+        "path": resolved.as_posix(),
+        "stat": [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns],
+    }
+
+
+def _provider_tool_inputs(target: RepoTarget, provider: str, paths: set[str]) -> dict[str, object]:
+    if not paths:
+        return {}
+    if provider == "typescript_compiler":
+        from .graph_typescript_provider import BUNDLED_TYPESCRIPT_VERSION, _find_compiler
+
+        compiler, source = _find_compiler(target.root_path, paths)
+        if compiler is None:
+            compiler = Path(__file__).with_name("providers") / f"typescript-{BUNDLED_TYPESCRIPT_VERSION}.js.gz"
+            source = "repoctl_bundled"
+        node = shutil.which("node")
+        return {
+            "node": _tool_file_identity(Path(node) if node else None),
+            "compiler": _tool_file_identity(compiler),
+            "source": source,
+            "configured": os.environ.get("REPOCTL_TYPESCRIPT_LIB", "").strip(),
+        }
+    if provider == "dart_analyzer":
+        from .graph_dart_provider import _dart_executable, _dart_sdk_path
+
+        dart, source = _dart_executable()
+        sdk = _dart_sdk_path(dart) if dart else ""
+        dependencies = {}
+        for name in ("pubspec.yaml", "pubspec.lock"):
+            record = _path_record(Path(__file__).with_name("providers") / name, logical_path=name)
+            dependencies[name] = {key: record[key] for key in ("kind", "content_sha256") if key in record}
+        return {
+            "executable": _tool_file_identity(Path(dart) if dart else None),
+            "sdk_version": _tool_file_identity(Path(sdk) / "version" if sdk else None),
+            "dependencies": dependencies,
+            "source": source,
+        }
+    if provider == "csharp_roslyn":
+        from .graph_csharp_provider import _find_roslyn, _system_web_extensions
+
+        roslyn, source = _find_roslyn()
+        mono = shutil.which("mono")
+        return {
+            "mono": _tool_file_identity(Path(mono) if mono else None),
+            "roslyn": {
+                name: _tool_file_identity(roslyn / name) if roslyn else None
+                for name in ("csi.exe", "Microsoft.CodeAnalysis.dll", "Microsoft.CodeAnalysis.CSharp.dll")
+            },
+            "references": _tool_file_identity(_system_web_extensions()),
+            "source": source,
+            "configured": {
+                name: os.environ.get(name, "").strip()
+                for name in ("REPOCTL_ROSLYN_DIR", "UNITY_EDITOR_PATH", "MONO_PATH")
+            },
+        }
+    interpreter = {
+        "executable": _tool_file_identity(Path(sys.executable)), "version": sys.version, "prefix": sys.prefix,
+    }
+    if provider == "tree_sitter_structural":
+        from importlib.metadata import PackageNotFoundError, version
+
+        packages = {}
+        for name in ("tree-sitter", "tree-sitter-language-pack"):
+            try:
+                packages[name] = version(name)
+            except PackageNotFoundError:
+                packages[name] = None
+        return {**interpreter, "packages": packages}
+    return interpreter
+
+
 def _provider_config_state(
     target: RepoTarget,
     provider: str,
     inventory_records: list[dict[str, object]],
-) -> tuple[dict[str, str], str]:
+) -> tuple[dict[str, str], str, dict[str, object]]:
     records = _config_records(target, provider, inventory_records)
     files = {
         str(record.get("path") or ""): digest_data(record)
         for record in records
         if str(record.get("path") or "")
     }
-    return files, digest_data(records)
+    paths = {
+        str(record["path"]) for record in inventory_records
+        if record.get("language") in PROVIDER_LANGUAGES[provider]
+        and record.get("classification") != "excluded"
+    }
+    tools = _provider_tool_inputs(target, provider, paths)
+    return files, digest_data({"files": records, "tools": tools}), tools
 
 
 def _knowledge_input_fingerprint(record: dict[str, Any]) -> str:
@@ -395,12 +483,13 @@ def collect_graph_inputs(
         ]
         source_records.sort(key=lambda item: str(item.get("path") or ""))
         paths = {str(record["path"]) for record in source_records}
-        config_files, config_digest = _provider_config_state(target, provider, inventory_records)
+        config_files, config_digest, tool_inputs = _provider_config_state(target, provider, inventory_records)
         providers[provider] = {
             "input_version": PROVIDER_INPUT_VERSIONS[provider],
             "files": {str(record["path"]): digest_data(record) for record in source_records},
             "config_files": config_files,
             "config_digest": config_digest,
+            "tool_inputs": tool_inputs,
             "units": _provider_units(provider, target, paths),
         }
 
@@ -549,6 +638,9 @@ def _provider_result_from_dict(data: dict[str, Any], *, expected_provider: str) 
         "symbol_failed_paths",
         "call_failed_paths",
         "failures",
+        "rpc_invocations",
+        "rpc_analyzed_paths",
+        "rpc_failed_paths",
     )
     if any(not isinstance(data.get(field), list) for field in collection_fields):
         return None
@@ -595,11 +687,9 @@ def _provider_result_from_dict(data: dict[str, Any], *, expected_provider: str) 
                 anchor=anchor,
             )
         )
-    raw_rpc_invocations = data.get("rpc_invocations", [])
-    raw_rpc_analyzed_paths = data.get("rpc_analyzed_paths", [])
-    raw_rpc_failed_paths = data.get("rpc_failed_paths", [])
-    if not isinstance(raw_rpc_invocations, list) or not isinstance(raw_rpc_analyzed_paths, list) or not isinstance(raw_rpc_failed_paths, list):
-        return None
+    raw_rpc_invocations = data["rpc_invocations"]
+    raw_rpc_analyzed_paths = data["rpc_analyzed_paths"]
+    raw_rpc_failed_paths = data["rpc_failed_paths"]
     rpc_invocations: list[RpcInvocationFact] = []
     rpc_fact_ids: set[str] = set()
     for raw in raw_rpc_invocations:
@@ -710,7 +800,7 @@ def _provider_result_from_dict(data: dict[str, Any], *, expected_provider: str) 
         )
     raw_symbol_coverage = data.get("symbol_coverage")
     raw_call_coverage = data.get("call_coverage")
-    raw_rpc_coverage = data.get("rpc_coverage", {"evidence_level": "precise", "coverage_gaps": []})
+    raw_rpc_coverage = data.get("rpc_coverage")
     if not isinstance(raw_symbol_coverage, dict) or not isinstance(raw_call_coverage, dict) or not isinstance(raw_rpc_coverage, dict):
         return None
     if (
@@ -1131,6 +1221,7 @@ def _collect_graph_freshness(
     )
     previous_provider_states = manifest.get("providers") if isinstance(manifest.get("providers"), dict) else {}
     changed_provider_configs: dict[str, list[str]] = {}
+    changed_provider_tools: list[str] = []
     missing_provider_artifacts = sorted(set(PROVIDER_LANGUAGES) - set(provider_results))
     provider_stale_paths: dict[str, list[str]] = {
         provider: sorted(
@@ -1143,7 +1234,9 @@ def _collect_graph_freshness(
     provider_state_changed = bool(missing_provider_artifacts)
     for provider in PROVIDER_LANGUAGES:
         previous_state = previous_provider_states.get(provider) if isinstance(previous_provider_states.get(provider), dict) else {}
-        current_config_files, current_config_digest = _provider_config_state(target, provider, inventory_records)
+        current_config_files, current_config_digest, tool_inputs = _provider_config_state(target, provider, inventory_records)
+        if previous_state.get("tool_inputs") != tool_inputs:
+            changed_provider_tools.append(provider)
         previous_config_files = previous_state.get("config_files") if isinstance(previous_state.get("config_files"), dict) else {}
         config_paths = sorted(
             path
@@ -1253,6 +1346,7 @@ def _collect_graph_freshness(
         "provider_state_changed": provider_state_changed,
         "missing_provider_artifacts": missing_provider_artifacts,
         "changed_provider_configs": changed_provider_configs,
+        "changed_provider_tools": sorted(changed_provider_tools),
         "changed_provider_config_count": sum(len(paths) for paths in changed_provider_configs.values()),
         "provider_stale_paths": provider_stale_paths,
         "semantic_stale_paths": semantic_stale_paths,
@@ -1546,6 +1640,19 @@ def _read_provider_results(
     return results, []
 
 
+def _provider_retry_paths(result: SemanticProviderResult | None, paths: set[str]) -> set[str]:
+    if result is None:
+        return set(paths)
+    analyzed = set(result.symbol_analyzed_paths) & set(result.call_analyzed_paths)
+    failed = {
+        *result.import_failed_paths, *result.symbol_failed_paths,
+        *result.call_failed_paths, *result.rpc_failed_paths,
+    }
+    for failure in result.failures:
+        failed.update(failure.paths or paths)
+    return (paths - analyzed) | (failed & paths)
+
+
 def materialize_graph(
     root: Path,
     *,
@@ -1592,7 +1699,15 @@ def materialize_graph(
     if any(problem.severity == "error" for problem in index_result[1]):
         return None, index_result[1], {"repository": target.to_dict(), "materialization": {"status": "unavailable"}}
     import_resolutions, _import_meta = import_result
-    if not rebuild and previous_snapshot is not None and str(previous_manifest.get("input_digest") or "") == current["input_digest"]:
+    retry_paths = {
+        provider: _provider_retry_paths(previous_provider_results.get(provider), set(current["providers"][provider]["files"]))
+        for provider in PROVIDER_LANGUAGES
+    }
+    if (
+        not rebuild and previous_snapshot is not None
+        and str(previous_manifest.get("input_digest") or "") == current["input_digest"]
+        and not any(retry_paths.values())
+    ):
         source_index, source_problems = materialize_source_index(
             root, target=target, database_path=state_dir / "source-index.sqlite3",
         )
@@ -1645,7 +1760,7 @@ def materialize_graph(
         else:
             analysis_paths = _affected_paths(
                 provider,
-                changed_paths=changed_paths,
+                changed_paths=changed_paths | retry_paths[provider],
                 current_state=current_state,
                 previous_state=previous_state,
                 import_resolutions=import_resolutions,

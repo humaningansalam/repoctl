@@ -42,7 +42,6 @@ def _journal(root: Path, *, write: bool):
         if not stat.S_ISREG(info.st_mode) or (write and info.st_nlink != 1):
             raise RepoctlError("unsafe debug journal", code="unsafe_debug_path")
         if os.name == "posix":
-            # v0.16 also locks this descriptor while appending or rotating.
             import fcntl
             mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
             fcntl.flock(fd, mode | fcntl.LOCK_NB)
@@ -90,7 +89,6 @@ def record_command(root: Path, payload: dict, *, exit_code: int, duration_ms: in
     repo_id = (data.get("repository") or {}).get("id") or task.get("repo_id") or data.get("repo_id") or ""
     target = {"repo_id": repo_id} if len(repo_id) <= 64 and REPO_ID_RE.fullmatch(repo_id) else {}
     task_id = task.get("id") or data.get("task_id", "")
-    # The v2 target accepts timestamp-only IDs. Other Tasks are identified by their returned path.
     if re.fullmatch(r"T-[0-9]{14}Z", task_id):
         target["task_id"] = task_id
     started = datetime.now(UTC) - timedelta(milliseconds=duration_ms)
@@ -147,7 +145,7 @@ def debug_summary(root: Path) -> dict[str, Any]:
                     row = json.loads(line)
                     command, stamp, exit_code = row["command"], row["timestamp"], row["outcome"]["exit_code"]
                     if (row["schema"] != SCHEMA or type(row["schema_version"]) is not int or
-                            row["schema_version"] not in (1, 2) or
+                            row["schema_version"] != 2 or
                             not isinstance(stamp, str) or type(exit_code) is not int or
                             not re.fullmatch(r"[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*", command)):
                         raise ValueError

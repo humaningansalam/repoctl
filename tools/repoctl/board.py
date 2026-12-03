@@ -4,10 +4,10 @@ import re
 from dataclasses import dataclass
 from hashlib import sha256
 
-from .io import RepoctlError
+from .io import RepoctlError, source_lines
 from .markdown import (
-    document_block_ranges, find_section, inline_plain_text, insert_document_block,
-    list_item_ranges, serialize_plain_text,
+    bullet_item_ranges, document_block_ranges, escape_inline_text, find_section,
+    inline_plain_text, insert_document_block,
 )
 
 
@@ -32,12 +32,13 @@ def _backlog_id(raw: str) -> str:
 def read_backlog_items(board_text: str) -> list[BacklogItem]:
     section = find_section(board_text, "Backlog")
     items: list[BacklogItem] = []
-    for start, end in list_item_ranges(board_text):
-        if not (section.body_start <= start < section.end) or not board_text.startswith("- ", start):
+    for start, end in bullet_item_ranges(board_text):
+        if not (section.body_start <= start < section.end):
             continue
         end = min(end, section.end)
         raw = board_text[start:end].rstrip("\r\n")
-        title = inline_plain_text(re.split(r"\r\n?|\n", raw, maxsplit=1)[0][2:].strip())
+        first_line = source_lines(raw)[0].rstrip("\r\n")
+        title = inline_plain_text(first_line.lstrip(" \t")[1:].strip())
         line_start = len(re.findall(r"\r\n?|\n", board_text[:start])) + 1
         line_end = line_start + len(re.findall(r"\r\n?|\n", raw))
         items.append(BacklogItem(_backlog_id(raw), title, raw, line_start, line_end, start, end))
@@ -57,7 +58,7 @@ def add_backlog_item(board_text: str, title: str, body: str = "") -> tuple[str, 
     if not title.strip() or any(char in title for char in "\r\n\x00"):
         raise RepoctlError("Backlog title must be a nonempty single line", code="invalid_title")
     section = find_section(board_text, "Backlog")
-    raw = f"-   {serialize_plain_text(title.strip())}"
+    raw = f"-   {escape_inline_text(title.strip())}"
     if body:
         lines = re.split(r"\r\n?|\n", body)
         raw += "\n\n" + "\n".join(f"    {line}" if line else "" for line in lines)

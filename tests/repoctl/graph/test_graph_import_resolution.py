@@ -305,7 +305,10 @@ def test_graph_resolves_dart_relative_and_local_package_imports(tmp_path: Path, 
     repo = tmp_path / "repos"
     init_repo(repo)
     (repo / "lib/src").mkdir(parents=True)
-    (repo / "pubspec.yaml").write_text("name: demo_app\n", encoding="utf-8")
+    (repo / "pubspec.yaml").write_text(
+        "name: 'demo_app' # application package\n# documentation\u2028name: example_only\n",
+        encoding="utf-8",
+    )
     (repo / "lib/main.dart").write_text(
         "import './src/local.dart';\n"
         "import 'package:demo_app/src/session.dart';\n",
@@ -357,7 +360,7 @@ def test_dart_parts_resolve_reciprocal_relative_and_package_uris(tmp_path: Path)
         "lib/parts/owner.dart": "library another_owner;\n",
         "lib/parts/package.dart": "part of 'package:demo/owner.dart';\n",
     }
-    (tmp_path / "pubspec.yaml").write_text("name: demo\n", encoding="utf-8")
+    (tmp_path / "pubspec.yaml").write_text("name: demo # package owner\n", encoding="utf-8")
     entries = []
     for path, source in sources.items():
         source_path = tmp_path / path

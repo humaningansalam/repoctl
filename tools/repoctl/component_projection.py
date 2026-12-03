@@ -7,6 +7,7 @@ from pathlib import PurePosixPath
 from typing import Any, Callable
 
 from .graph_model import GraphNode, GraphSnapshot, digest_data
+from .io import source_lines
 
 
 _RELATION_KINDS = {"IMPORTS_FILE", "CALLS", "TESTS_FILE", "USES_FILE"}
@@ -266,8 +267,9 @@ def _yaml_static_scalar(value: str) -> str:
     return raw
 
 
-def _yaml_top_level_name(text: str) -> str:
-    lines = text.removeprefix("\ufeff").splitlines()
+def pubspec_package_name(text: str) -> str:
+    """Read the package name shared by component and import resolution."""
+    lines = source_lines(text.removeprefix("\ufeff"))
     values = [
         (index, line.partition(":")[2])
         for index, line in enumerate(lines)
@@ -297,11 +299,46 @@ def _cargo_package_name(text: str) -> object:
 
 
 def _go_module_name(text: str) -> str:
-    values = [line.removeprefix("module ").strip() for line in text.splitlines() if line.startswith("module ")]
+    tokens = re.findall(
+        r'//[^\n]*|"(?:[^"\\\n]|\\[^\n])*"|`[^`\n]*`|[ \t\r]+|\n|=>|[()]|(?:(?!//|=>)[^ \t\r\n()"`])+|["`]',
+        text,
+    )
+    statements: list[list[str]] = []
+    statement: list[str] = []
+    depth = 0
+    for token in tokens:
+        if token.startswith("//") or (token != "\n" and token[0] in " \t\r"):
+            continue
+        if token == "\n":
+            if not depth and statement:
+                statements.append(statement)
+                statement = []
+            continue
+        statement.append(token)
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+            if depth < 0:
+                return ""
+    if depth:
+        return ""
+    if statement:
+        statements.append(statement)
+    declarations = [statement[1:] for statement in statements if statement[0] == "module"]
+    if len(declarations) != 1:
+        return ""
+    values = declarations[0]
+    if values[:1] == ["("] and values[-1:] == [")"]:
+        values = values[1:-1]
     if len(values) != 1:
         return ""
     value = values[0]
-    return value if value and not value.startswith(("=>", "//")) and not any(char.isspace() for char in value) else ""
+    if len(value) > 1 and value[0] == value[-1] == "`":
+        return value[1:-1]
+    if len(value) > 1 and value[0] == value[-1] == '"':
+        return re.sub(r"\\(.)", r"\1", value[1:-1])
+    return value if value not in {"(", ")", "=>", '"', "`"} else ""
 
 
 def _balanced_call_body(text: str, start: int) -> tuple[str, int] | None:
@@ -733,9 +770,9 @@ DEFAULT_COMPONENT_MANIFEST_REGISTRY = ComponentManifestRegistry(
     (
         ComponentManifestProvider("package.json", _matches_name("package.json"), _json_project_name),
         ComponentManifestProvider("pyproject.toml", _matches_name("pyproject.toml"), _pyproject_name),
-        ComponentManifestProvider("pubspec.yaml", _matches_name("pubspec.yaml"), _yaml_top_level_name, revision=3),
+        ComponentManifestProvider("pubspec.yaml", _matches_name("pubspec.yaml"), pubspec_package_name, revision=4),
         ComponentManifestProvider("Cargo.toml", _matches_name("Cargo.toml"), _cargo_package_name),
-        ComponentManifestProvider("go.mod", _matches_name("go.mod"), _go_module_name, revision=2),
+        ComponentManifestProvider("go.mod", _matches_name("go.mod"), _go_module_name, revision=3),
         ComponentManifestProvider("unity.asmdef", lambda path: path.suffix == ".asmdef", _json_project_name),
         ComponentManifestProvider(
             "Package.swift",
