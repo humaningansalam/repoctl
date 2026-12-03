@@ -139,10 +139,10 @@ def resolve_repo_selector_path(
 def _git_path(path: Path, option: str) -> Path | None:
     if not path.exists():
         return None
+    result = subprocess.run(["git", "rev-parse", option], cwd=path, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
     try:
-        result = subprocess.run(["git", "rev-parse", option], cwd=path, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
-        if result.returncode != 0 or not result.stdout.strip():
-            return None
         return (path / result.stdout.strip()).resolve()
     except OSError:
         return None

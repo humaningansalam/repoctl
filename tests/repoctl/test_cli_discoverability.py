@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from tools.repoctl.cli import main
 from tests.repoctl.workspace.test_check import add_task, run_json, task_text, write_workspace
 
@@ -143,3 +145,46 @@ def test_task_list_selects_status_across_document_locations(tmp_path: Path, caps
     code, checked = run_json(tmp_path, capsys, "check")
     assert code == 0
     assert checked["data"]["task_count"] == 6
+
+
+@pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
+def test_created_task_metadata_round_trips_unicode_separators(tmp_path: Path, capsys, separator: str) -> None:
+    title = f"Release{separator}notes"
+    owner = f"Platform{separator}team"
+    dependency = f"design{separator}review"
+    code, created = run_json(
+        tmp_path, capsys, "task", "create", title,
+        "--owner", owner, "--depends-on", dependency,
+    )
+    assert code == 0
+    task_id = created["data"]["task_id"]
+    code, shown = run_json(tmp_path, capsys, "task", "show", task_id)
+    assert code == 0
+    assert shown["data"]["title"] == title
+    assert shown["data"]["frontmatter"]["owner"] == owner
+    assert shown["data"]["frontmatter"]["depends_on"] == [dependency]
+    code, listed = run_json(tmp_path, capsys, "task", "list")
+    assert code == 0
+    assert [(task["id"], task["title"]) for task in listed["data"]["tasks"]] == [(task_id, title)]
+
+
+def test_full_resume_preserves_repeated_handoffs_and_reports_the_ambiguity(tmp_path: Path, capsys) -> None:
+    body = "## Handoff\nEarlier instruction.\n## Handoff\nCurrent instruction.  \n\n"
+    path = add_task(tmp_path, "one.md", task_text("one", status="doing", body=body))
+    original = path.read_bytes()
+    code, compact = run_json(tmp_path, capsys, "task", "resume", "one")
+    assert code == 2
+    assert compact["problems"][0]["code"] == "duplicate_section"
+
+    code, full = run_json(tmp_path, capsys, "task", "resume", "one", "--full")
+    assert code == 0
+    assert full["data"]["task"]["body"] == body
+    assert full["data"]["task"]["frontmatter"]["id"] == "one"
+    assert full["data"]["handoff"] is None
+    assert full["warnings"][0]["code"] == "duplicate_section"
+
+    assert main(["--workspace-root", str(tmp_path), "task", "resume", "one", "--full"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.encode() == original
+    assert "duplicate_section" in captured.err
+    assert path.read_bytes() == original

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -204,6 +206,26 @@ def test_plain_git_root_is_a_source_repository_without_task_documents(tmp_path: 
 def test_empty_repository_configuration_allows_workspace_documents(tmp_path: Path) -> None:
     write_settings(tmp_path, {"repositories": []})
     assert repo_layout(tmp_path).targets == ()
+
+
+@pytest.mark.parametrize("command", [("repo", "list"), ("check",)])
+def test_discovery_reports_an_unavailable_git_executable(tmp_path: Path, command: tuple[str, ...]) -> None:
+    init_repo(tmp_path)
+    runtime = Path(__file__).resolve().parents[3]
+    result = subprocess.run(
+        [sys.executable, "-P", "-B", "-m", "tools.repoctl",
+         "--workspace-root", str(tmp_path), *command, "--json"],
+        cwd=tmp_path,
+        env={**os.environ, "PATH": "", "PYTHONPATH": str(runtime)},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["command"] == ".".join(command)
+    assert payload["problems"][0]["code"] == "io_error"
 
 
 @pytest.mark.parametrize("failure", ["unreadable", "changed"])
