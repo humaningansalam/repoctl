@@ -13,7 +13,7 @@ Use each command's `--help` for selectors. Select the repository explicitly when
 
 ## Text search
 
-Each result identifies the file, source kind, line range, snippet and SHA-256 of its bytes. Exact paths, filenames and stems rank first. For an identifier query, a whole, case-sensitive occurrence ranks ahead of split-word matches and anchors the snippet. BM25 orders files within each group, using the same scoring for every file kind.
+Each result identifies the file, source kind, line range, snippet and SHA-256 of its bytes. Snippet lines show up to 240 characters, with an ellipsis where text was omitted. Line numbers refer to the original file. Exact paths, filenames and stems rank first. For an identifier query, a whole, case-sensitive occurrence ranks ahead of split-word matches and anchors the snippet. BM25 orders files within each group, using the same scoring for every file kind.
 
 Search reports total matches, returned count, truncation, files searched, and skipped files. Non-UTF-8 and binary files are outside the text corpus. Unreadable sources or files that change during a read produce partial coverage.
 
