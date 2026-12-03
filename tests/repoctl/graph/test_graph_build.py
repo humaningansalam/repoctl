@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import hashlib
+import subprocess
 from pathlib import Path
 
 from tools.repoctl.code_index import CodeIndexEntry
@@ -17,7 +18,7 @@ from tools.repoctl.graph_store import (
 from tools.repoctl.repositories import RepoTarget, require_repo_target
 from tools.repoctl.io import Problem
 from tests.repoctl.workspace.test_check import write_workspace
-from tests.repoctl.repository.test_repositories import init_repo, write_settings
+from tests.repoctl.repository.test_repositories import commit_all, init_repo, write_settings
 
 
 
@@ -655,3 +656,119 @@ def test_structural_incremental_build_preserves_cross_file_context(tmp_path: Pat
     assert not empty_problems and not clean_problems
     assert not [edge for edge in empty.edges if edge.kind in {"CALLS", "IMPORTS_FILE"}]
     assert empty.to_dict() == clean.to_dict()
+
+
+def _typescript_compiler_wrapper(root: Path, name: str, prefix: str = "") -> Path:
+    from tools.repoctl.graph_typescript_provider import _bundled_compiler
+
+    compiler, _source = _bundled_compiler(root)
+    assert compiler is not None
+    wrapper = root / name
+    wrapper.write_text(prefix + "module.exports = require(" + json.dumps(str(compiler)) + ");\n")
+    return wrapper
+
+
+def test_graph_build_retries_a_failed_provider_without_changing_source(tmp_path: Path, monkeypatch, capsys) -> None:
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    (repo / "app.ts").write_text("export function helper() { return 42; }\n")
+    unavailable = tmp_path / "compiler-unavailable"
+    unavailable.touch()
+    compiler = _typescript_compiler_wrapper(
+        tmp_path, "compiler.cjs",
+        "if (require('node:fs').existsSync(" + json.dumps(str(unavailable))
+        + ")) throw new Error('temporary compiler failure');\n",
+    )
+    monkeypatch.setenv("REPOCTL_TYPESCRIPT_LIB", str(compiler))
+
+    def call(*words):
+        assert main(["--workspace-root", str(tmp_path), *words, "--json"]) == 0
+        return json.loads(capsys.readouterr().out)["data"]
+
+    first = call("graph", "build")
+    assert any(
+        failure["code"] == "typescript_provider_failed"
+        for failure in first["summary"]["completeness"]["provider_failures"]
+    )
+    unavailable.unlink()
+    recovered = call("graph", "build")
+    assert recovered["materialization"]["updated_providers"] == ["typescript_compiler"]
+    assert call("graph", "query", "--symbol", "helper")["result"]["query_status"] == "found"
+    assert call("graph", "build")["materialization"]["status"] == "reused"
+
+
+def test_graph_build_observes_a_changed_compiler_selection(tmp_path: Path, monkeypatch, capsys) -> None:
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    (repo / "app.ts").write_text("export function helper() { return 42; }\n")
+    working = _typescript_compiler_wrapper(tmp_path, "working.cjs")
+    broken = _typescript_compiler_wrapper(
+        tmp_path, "broken.cjs", "throw new Error('selected compiler is unavailable');\n",
+    )
+    monkeypatch.setenv("REPOCTL_TYPESCRIPT_LIB", str(working))
+
+    def call(*words):
+        assert main(["--workspace-root", str(tmp_path), *words, "--json"]) == 0
+        return json.loads(capsys.readouterr().out)["data"]
+
+    call("graph", "build")
+    assert call("graph", "query", "--symbol", "helper")["result"]["query_status"] == "found"
+    monkeypatch.setenv("REPOCTL_TYPESCRIPT_LIB", str(broken))
+    changed = call("graph", "query", "--symbol", "helper")
+    assert changed["freshness"]["status"] == "stale"
+    assert changed["freshness"]["changed_provider_tools"] == ["typescript_compiler"]
+    selected = call("graph", "build")
+    assert any(
+        failure["code"] == "typescript_provider_failed"
+        for failure in selected["summary"]["completeness"]["provider_failures"]
+    )
+    assert call("graph", "query", "--symbol", "helper")["result"]["query_status"] == "unavailable"
+    monkeypatch.setenv("REPOCTL_TYPESCRIPT_LIB", str(working))
+    call("graph", "build")
+    assert call("graph", "query", "--symbol", "helper")["result"]["query_status"] == "found"
+
+
+def test_graph_refreshes_tracked_files_when_git_diff_is_empty(tmp_path: Path, capsys) -> None:
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    source = repo / "module.py"
+    source.write_text("def original():\n    return 1\n", encoding="utf-8")
+    commit_all(repo)
+
+    def call(*words):
+        assert main(["--workspace-root", str(tmp_path), *words, "--json"]) == 0
+        return json.loads(capsys.readouterr().out)["data"]
+
+    call("graph", "build")
+    subprocess.run(
+        ["git", "update-index", "--assume-unchanged", "module.py"], cwd=repo, check=True,
+    )
+    source.write_text("def replacement():\n    return 2\n", encoding="utf-8")
+    assert subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True) == ""
+
+    stale = call("graph", "query", "--symbol", "original")
+    assert stale["freshness"]["status"] == "stale"
+    assert stale["freshness"]["changed_paths"] == ["module.py"]
+
+    refreshed = call("graph", "build")["materialization"]
+    assert refreshed["status"] == "updated"
+    assert refreshed["code_index"]["changed_paths"] == ["module.py"]
+    assert refreshed["source_index"]["updated_paths"] == ["repos/module.py"]
+    current = call("graph", "query", "--symbol", "replacement")
+    assert current["result"]["query_status"] == "found"
+    assert current["freshness"]["status"] == "current"
+    assert call("graph", "query", "--symbol", "original")["result"]["query_status"] == "not_found"
+
+    indexed = call("index", "code")
+    assert next(item for item in indexed["files"] if item["path"] == "module.py")["symbols"] == ["replacement"]
+    searched = call("graph", "search", "replacement")
+    assert searched["index"]["status"] == "current"
+    assert any(item["path"] == "repos/module.py" for item in searched["results"])
+    assert all(
+        item["path"] != "repos/module.py"
+        for item in call("graph", "search", "original")["results"]
+    )
+    assert call("graph", "build")["materialization"]["status"] == "reused"

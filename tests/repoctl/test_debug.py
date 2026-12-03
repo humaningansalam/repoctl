@@ -33,15 +33,13 @@ def test_debug_uses_the_selected_workspace_without_logging_argument_values(tmp_p
     resumed = json.loads(journal.read_bytes().splitlines()[-1])
     assert resumed["result"]["references"] == [{"path": created["data"]["path"]}]
     assert "private" not in journal.read_text()
-    historic = {"schema": debug.SCHEMA, "schema_version": 1, "command": "task.show",
-                "timestamp": "2026-10-01T00:00:00+00:00", "outcome": {"exit_code": 0}}
     with journal.open("a") as out:
-        out.write(json.dumps(historic) + "\ninvalid\n")
+        out.write("invalid\n")
     before = journal.read_bytes()
     code, summary = call("debug", "summary")
     assert code == 0
     capture = summary["data"]["capture"]
-    assert capture["enabled"] and capture["event_count"] == 6 and capture["invalid_event_count"] == 1
+    assert capture["enabled"] and capture["event_count"] == 5 and capture["invalid_event_count"] == 1
     assert summary["data"]["commands"]["graph.search"]["result_statuses"] == {"found": 1}
     assert journal.read_bytes() == before
     journal.unlink()

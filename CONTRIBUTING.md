@@ -8,11 +8,11 @@ Work in the repoctl Git checkout:
 
 ```sh
 uv sync --locked --extra structural
-uv run --locked --extra structural pytest -q
+uv run --locked --extra structural pytest -q -ra
 git diff --check
 ```
 
-During development, run the existing tests relevant to the change. A regression case should reproduce the failure and check its observable result. Report optional analyzer coverage alongside the test result.
+During development, run the existing tests relevant to the change. A regression case should reproduce the failure and check its observable result. For Dart analysis, prepare the SDK and provider dependencies described in [Run from Git](README.md#run-from-git). CI installs the Dart SDK and resolves the same lockfile before running the suite. Report skipped analyzer coverage alongside local test results.
 
 ## Code map
 

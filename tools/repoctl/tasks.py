@@ -13,8 +13,8 @@ from uuid import uuid4
 
 from .io import Problem, RepoctlError, publish_text
 from .markdown import (
-    record_section_entry, find_section, parse_frontmatter,
-    replace_frontmatter_line, section_ranges, serialize_plain_text,
+    escape_inline_text, parse_frontmatter, plain_text_block, record_section_entry,
+    replace_frontmatter_line, section_body, section_ranges,
 )
 
 OPEN_STATUSES = {"todo", "doing", "blocked"}
@@ -91,15 +91,17 @@ def _read_task_ids(path: Path, root: Path) -> set[str]:
     """Read identity fields only; the selected document is parsed in full."""
     _contained_path(root, path)
     identities: set[str] = set()
-    with path.open("rb") as source:
-        if source.readline() not in {b"---\n", b"---\r\n"}:
+    # Surrogate escape lets unrelated invalid body bytes remain unparsed.
+    with path.open(encoding="utf-8", errors="surrogateescape", newline="") as source:
+        if source.readline() not in {"---\n", "---\r\n", "---\r"}:
             return identities
         while line := source.readline():
-            if line in {b"---\n", b"---\r\n", b"---"}:
+            if line.rstrip("\r\n") == "---":
                 break
-            key, separator, _value = line.partition(b":")
-            if separator and key.strip() == b"id":
-                fields, _body = parse_frontmatter("---\n" + line.decode("utf-8").rstrip("\r\n") + "\n---\n")
+            key, separator, _value = line.partition(":")
+            if separator and key.strip() == "id":
+                line.encode("utf-8")  # Identity fields themselves must be valid UTF-8.
+                fields, _body = parse_frontmatter("---\n" + line.rstrip("\r\n") + "\n---\n")
                 if identity := str(fields.get("id") or ""):
                     identities.add(identity)
     return identities
@@ -200,7 +202,7 @@ def prepare_task_create(
     ) + "---\n"
     return TaskEdit(
         task_id, f"docs/tasks/{task_id}--{slug}.md",
-        front + (f"\n# {serialize_plain_text(title)}\n" if body is None else body),
+        front + (f"\n# {escape_inline_text(title)}\n" if body is None else body),
     )
 
 
@@ -250,19 +252,18 @@ def prepare_task_block(root: Path, task_id: str, *, reason: str = "") -> TaskEdi
 
 def _record_lifecycle_note(text: str, message: str) -> str:
     message = re.sub(r"\r\n?|\n", "\n", message.strip("\r\n"))
-    entry = f"{utc_stamp()}: {serialize_plain_text(message)}"
+    entry = f"{utc_stamp()}: {plain_text_block(message)}"
     _, body = parse_frontmatter(text)
     return text[:len(text) - len(body)] + record_section_entry(body, "Execution Log", entry)
 
 
 def task_handoff_body(task: Task) -> str | None:
     try:
-        section = find_section(task.body, "Handoff")
+        return section_body(task.body, "Handoff")
     except RepoctlError as exc:
         if exc.code == "missing_section":
             return None
         raise
-    return task.body[section.body_start:section.end].strip()
 
 
 def validate_tasks(tasks: list[Task]) -> list[Problem]:

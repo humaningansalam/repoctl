@@ -117,7 +117,7 @@ def test_resume_keeps_handoff_and_exposes_separately_recorded_verification(tmp_p
     assert selected["data"]["handoff"] == "Release is on hold."
     assert selected["data"]["sections"] == ["Execution Log", "Verification"]
     code, verification = run_json(tmp_path, capsys, "task", "show", "release", "--section", "Verification")
-    assert code == 0 and verification["data"]["body"] == "Parser tests passed."
+    assert code == 0 and verification["data"]["body"] == "Parser tests passed.  "
     assert main(["--workspace-root", str(tmp_path), "task", "resume", "release", "--full"]) == 0
     assert capsys.readouterr().out == path.read_text()
 

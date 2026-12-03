@@ -47,17 +47,15 @@ def typescript_analysis_units(repo: Path, paths: set[str]) -> dict[str, str]:
     return units
 
 
-def _compiler_candidates(repo: Path, entries: list[CodeIndexEntry]) -> list[tuple[Path, str]]:
+def _compiler_candidates(repo: Path, paths: set[str]) -> list[tuple[Path, str]]:
     candidates: list[tuple[Path, str]] = []
     configured = os.environ.get("REPOCTL_TYPESCRIPT_LIB", "").strip()
     if configured:
         candidates.append((Path(configured).expanduser(), "environment"))
 
     directories = {repo}
-    for entry in entries:
-        if entry.language not in TYPESCRIPT_PROVIDER_LANGUAGES:
-            continue
-        current = (repo / entry.path).parent
+    for path in paths:
+        current = (repo / path).parent
         while current == repo or repo in current.parents:
             directories.add(current)
             if current == repo:
@@ -92,8 +90,8 @@ def _compiler_candidates(repo: Path, entries: list[CodeIndexEntry]) -> list[tupl
     return deduped
 
 
-def _find_compiler(repo: Path, entries: list[CodeIndexEntry]) -> tuple[Path | None, str]:
-    for path, source in _compiler_candidates(repo, entries):
+def _find_compiler(repo: Path, paths: set[str]) -> tuple[Path | None, str]:
+    for path, source in _compiler_candidates(repo, paths):
         if path.is_file():
             return path.resolve(), source
     return None, ""
@@ -156,7 +154,7 @@ def build_typescript_semantics(
         return SemanticProviderResult(provider=PROVIDER, languages=tuple(sorted(TYPESCRIPT_PROVIDER_LANGUAGES)))
 
     node = shutil.which("node")
-    compiler, compiler_source = _find_compiler(target.root_path, relevant)
+    compiler, compiler_source = _find_compiler(target.root_path, set(paths))
     if compiler is None:
         compiler, compiler_source = _bundled_compiler(root)
     if not node or compiler is None:

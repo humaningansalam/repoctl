@@ -174,9 +174,20 @@ def test_shipped_manifest_providers_project_declared_field_components() -> None:
         ],
     }
     assert component_manifest_fact(
-        "name: demo_app # the package name\n",
+        "name: demo_app # the package name\n# documentation\u2028name: example_only\n",
         manifest_path="pubspec.yaml",
     ) == {"provider": "pubspec.yaml", "name": "demo_app"}
+    for declaration in (
+        "module example.com/demo // application module\n",
+        "module example.com/demo// adjacent comment\n",
+        "module example.com/demo\n// documentation\u2028module example.com/phantom\n",
+        '\tmodule "example.com/demo" // quoted name\n',
+        "module (\n\t`example.com/demo` // grouped name\n)\n",
+    ):
+        assert component_manifest_fact(
+            declaration + "\ngo 1.20\n",
+            manifest_path="go.mod",
+        ) == {"provider": "go.mod", "name": "example.com/demo"}
     assert component_manifest_fact(
         'rootProject.name = "demo"\n'
         'val docs = """\ninclude(":fake")\n"""\n'

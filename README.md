@@ -11,7 +11,15 @@ uv sync --locked --extra structural
 ./scripts/repoctl --help
 ```
 
-The launcher uses the checkout's `.venv` when present, otherwise `python3`. Set `PYTHON` to select an interpreter. The `structural` extra installs optional language analyzers. After updating the Git checkout, run the same `uv sync` command to synchronize its dependencies.
+The launcher uses the checkout's `.venv` when present, otherwise `python3`. Set `PYTHON` to select an interpreter. The `structural` extra installs tree-sitter parsers. After updating the Git checkout, run the same `uv sync` command to synchronize its dependencies.
+
+Dart analysis uses a Dart SDK on `PATH` and the locked dependencies in `tools/repoctl/providers/`. Prepare those dependencies from the repoctl checkout:
+
+```sh
+(cd tools/repoctl/providers && dart pub get --enforce-lockfile)
+```
+
+Graph builds then resolve that locked helper package offline. Dependency preparation failures and helper compilation failures are reported separately.
 
 Commands discover the workspace by walking upward from the current directory to the nearest `docs/tasks/`, `docs/repoctl.json` or Git boundary. Select a directory explicitly with `--workspace-root` or `REPOCTL_WORKSPACE_ROOT`. For example, from a workspace beside the repoctl checkout:
 
@@ -66,7 +74,7 @@ Knowledge commands select workspace notes by default. `--repo-id <ID>` associate
 Use `--json` for structured command results. The [JSON interface](docs/contracts/repoctl-json-contract.md) describes the response envelope, Task results and Knowledge observations.
 
 ```sh
-uv run --locked --extra structural pytest -q
+uv run --locked --extra structural pytest -q -ra
 git diff --check
 ```
 

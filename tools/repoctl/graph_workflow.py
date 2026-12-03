@@ -8,6 +8,7 @@ from typing import Any
 
 from .graph_model import GraphNode, GraphSnapshot
 from .git import normalize_repo_path
+from .io import source_lines
 from .path_roles import is_test_path
 from .repositories import RepoSelectorStatus, RepoTarget, resolve_repo_selector_path
 
@@ -624,7 +625,7 @@ def query_graph_workflow(
                 ):
                     continue
                 source = source_read(path)
-                matched_line = next((i for i, line in enumerate(source.splitlines(), 1) if needle.search(line)), 0)
+                matched_line = next((i for i, line in enumerate(source_lines(source), 1) if needle.search(line)), 0)
                 if matched_line or symbol.casefold() in Path(path).stem.casefold():
                     if suffix == ".rs" and re.search(
                         r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:mod\s+" + re.escape(symbol.rsplit(".", 1)[-1])

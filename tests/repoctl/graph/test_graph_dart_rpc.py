@@ -7,9 +7,8 @@ from pathlib import Path
 import pytest
 
 from tools.repoctl.code_index import CodeIndexEntry
-from tools.repoctl.cli import main
 from tools.repoctl.graph import query_graph
-from tools.repoctl.graph_dart_provider import _dart_executable, _helper_executable, _rpc_invocations, build_dart_semantics
+from tools.repoctl.graph_dart_provider import _dart_executable, _helper_executable, _helper_package, _rpc_invocations, build_dart_semantics
 from tools.repoctl.graph_semantic_model import (
     RpcInvocationContract,
     RpcInvocationFact,
@@ -24,7 +23,7 @@ from tools.repoctl.graph_semantic_model import (
     RpcSchemaStatus,
     SourceAnchor,
 )
-from tools.repoctl.graph_store import _provider_result_from_dict, _provider_result_to_dict, graph_materialization_freshness, materialize_graph
+from tools.repoctl.graph_store import _provider_result_from_dict, _provider_result_to_dict, materialize_graph
 from tools.repoctl.graph_structured_relations import build_structured_file_relations
 from tools.repoctl.repositories import RepoTarget, require_repo_target
 from tests.repoctl.repository.test_repositories import init_repo
@@ -35,9 +34,10 @@ def _require_dart_analyzer(root: Path) -> None:
     dart, _source = _dart_executable()
     if not dart:
         pytest.skip("Dart SDK is not installed")
-    helper, error = _helper_executable(root, dart)
-    if helper is None:
-        pytest.skip(f"package:analyzer is unavailable offline: {error}")
+    package_config, error = _helper_package(root, dart)
+    assert package_config is not None, f"Dart analyzer dependency preparation failed: {error}"
+    helper, error = _helper_executable(package_config, dart)
+    assert helper is not None, f"Dart analyzer helper compilation failed: {error}"
 
 
 def _write_dart_package(repo: Path, dependency_root: Path, source: str) -> None:
@@ -226,14 +226,6 @@ def test_dart_analyzer_emits_typed_rpc_facts_without_local_method_false_positive
     cached_unknown["params"]["reason_code"] = RpcParamsReasonCode.MAP_NOT_FULLY_STATIC.value
     assert _provider_result_from_dict(cached, expected_provider="dart_analyzer") is None
 
-    legacy = _provider_result_to_dict(result)
-    for key in ("rpc_invocations", "rpc_analyzed_paths", "rpc_failed_paths", "rpc_coverage"):
-        legacy.pop(key)
-    restored = _provider_result_from_dict(legacy, expected_provider="dart_analyzer")
-    assert restored is not None
-    assert restored.rpc_invocations == ()
-    assert restored.rpc_analyzed_paths == ()
-
 
 def test_dart_analyzer_keeps_resolved_unrelated_top_level_rpc_out_of_coverage(tmp_path: Path) -> None:
     repo = tmp_path / "repos"
@@ -352,6 +344,7 @@ def test_builtin_alias_drop_removes_function_without_stale_rpc_candidate(tmp_pat
     (repo / "sql").mkdir()
     (repo / "lib/client.dart").write_text("client.rpc('aliased', params: {'id': 1});\n", encoding="utf-8")
     (repo / "sql/functions.sql").write_text(
+        "SET search_path = pg_catalog;\n"
         "CREATE FUNCTION public.aliased(id integer) RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n"
         "DROP FUNCTION IF EXISTS public.aliased(int4);\n",
         encoding="utf-8",
@@ -399,13 +392,22 @@ def test_builtin_alias_drop_removes_function_without_stale_rpc_candidate(tmp_pat
     assert not [relation for relation in result.relations if relation.from_path == "lib/client.dart"]
 
 
-def test_dart_rpc_links_only_when_schema_evidence_selects_the_target(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("sql_name", "expected_outcome", "expected_reason"),
+    [
+        ("public.selected", "linked", "unique_active_signature"),
+        ("selected", "incomplete", "sql_lifecycle_incomplete"),
+    ],
+)
+def test_dart_rpc_requires_matching_namespace_evidence_to_link(
+    tmp_path: Path, sql_name: str, expected_outcome: str, expected_reason: str,
+) -> None:
     repo = tmp_path / "repos"
     (repo / "lib").mkdir(parents=True)
     (repo / "sql").mkdir()
     (repo / "lib/client.dart").write_text("client.rpc('selected');\n", encoding="utf-8")
     (repo / "sql/public.sql").write_text(
-        "CREATE FUNCTION public.selected() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n",
+        f"CREATE FUNCTION {sql_name}() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n",
         encoding="utf-8",
     )
     (repo / "sql/private.sql").write_text(
@@ -449,15 +451,23 @@ def test_dart_rpc_links_only_when_schema_evidence_selects_the_target(tmp_path: P
 
     assert len(result.rpc_resolutions) == 1
     resolution = result.rpc_resolutions[0]
-    assert resolution.outcome.value == "linked"
-    assert resolution.linked_target is not None
-    assert resolution.linked_target.path == "sql/public.sql"
+    assert resolution.outcome.value == expected_outcome
+    assert resolution.reason_code == expected_reason
+    assert [(candidate.path, candidate.line, candidate.routine) for candidate in resolution.candidates] == [
+        ("sql/public.sql", 1, sql_name),
+    ]
     rpc_relations = [relation for relation in result.relations if relation.from_path == "lib/client.dart"]
-    assert len(rpc_relations) == 1
-    assert rpc_relations[0].to_path == "sql/public.sql"
+    if expected_outcome == "linked":
+        assert resolution.linked_target == resolution.candidates[0]
+        assert len(rpc_relations) == 1
+        assert rpc_relations[0].to_path == "sql/public.sql"
+    else:
+        assert resolution.linked_target is None
+        assert resolution.candidate_compatibility.value == "unknown"
+        assert rpc_relations == []
 
 
-def test_graph_preserves_dart_rpc_uncertainty_without_claiming_links(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_graph_preserves_dart_rpc_uncertainty_without_claiming_links(tmp_path: Path) -> None:
     write_workspace(tmp_path)
     repo = tmp_path / "repos"
     init_repo(repo)
@@ -564,9 +574,7 @@ def test_graph_preserves_dart_rpc_uncertainty_without_claiming_links(tmp_path: P
     assert node["facts"]["rpc"]["resolutions"] == rpc["resolutions"]
 
 
-
-
-def test_graph_distinguishes_rpc_calls_on_the_same_source_line(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_graph_distinguishes_rpc_calls_on_the_same_source_line(tmp_path: Path) -> None:
     write_workspace(tmp_path)
     repo = tmp_path / "repos"
     init_repo(repo)

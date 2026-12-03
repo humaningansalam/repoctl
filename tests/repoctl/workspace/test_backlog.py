@@ -377,3 +377,24 @@ def test_backlog_add_keeps_a_terminal_document_block_intact(
     assert main([*argv, "remove", added["id"], "--json"]) == 0
     capsys.readouterr()
     assert board.read_bytes() == original.encode("utf-8")
+
+
+@pytest.mark.parametrize("marker", ["* ", "+ ", "-\t", "  - "])
+def test_backlog_reads_commonmark_bullets_and_removes_only_selected_item(tmp_path: Path, capsys, marker: str) -> None:
+    from tools.repoctl.cli import main
+
+    board = tmp_path / "docs/BOARD.md"
+    board.parent.mkdir()
+    prefix = "# Board\n\n## Backlog\n\n"
+    selected = marker + "Selected item\n\n"
+    suffix = "## Notes\n\nKeep this section.\n"
+    board.write_text(prefix + selected + suffix)
+    argv = ["--workspace-root", str(tmp_path), "backlog"]
+    assert main([*argv, "list", "--json"]) == 0
+    items = json.loads(capsys.readouterr().out)["data"]["items"]
+    assert len(items) == 1
+    assert items[0]["title"] == "Selected item"
+    assert items[0]["raw"] == selected.rstrip("\n")
+    assert main([*argv, "remove", items[0]["id"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["item"] == items[0]
+    assert board.read_text() == prefix + suffix
