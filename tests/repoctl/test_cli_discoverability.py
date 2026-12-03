@@ -61,6 +61,10 @@ def test_resume_returns_a_unique_task_or_selection_choices(tmp_path: Path, capsy
     assert code == 0
     assert choices["data"]["task"] is None
     assert {task["id"] for task in choices["data"]["candidates"]} == {"first", "second"}
+    assert main(["--workspace-root", str(tmp_path), "task", "resume"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Select a Task by ID.", "first todo Task first", "second doing Task second",
+    ]
 
     code, selected = run_json(tmp_path, capsys, "task", "resume", "second")
     assert code == 0

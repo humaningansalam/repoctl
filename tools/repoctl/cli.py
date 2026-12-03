@@ -110,6 +110,10 @@ def _task_data(task: Any, *, full: bool = False) -> dict[str, Any]:
     return data
 
 
+def _task_row(task: Any) -> str:
+    return f"{task.id} {task.status} {task.title}"
+
+
 def cmd_task_list(args: argparse.Namespace) -> int:
     from .tasks import CLOSED_STATUSES, load_tasks
     tasks = load_tasks(_root(args))
@@ -120,7 +124,7 @@ def cmd_task_list(args: argparse.Namespace) -> int:
     if args.repo_id is not None:
         tasks = [task for task in tasks if task.repo_id == args.repo_id]
     return _emit(args, {"tasks": [_task_data(task) for task in tasks]},
-                 text="\n".join(f"{task.id} {task.status} {task.title}" for task in tasks) or "No Tasks.")
+                 text="\n".join(_task_row(task) for task in tasks) or "No Tasks.")
 
 
 def cmd_task_show(args: argparse.Namespace) -> int:
@@ -128,7 +132,7 @@ def cmd_task_show(args: argparse.Namespace) -> int:
     from .tasks import resolve_task
     task = resolve_task(_root(args), args.task_id)
     data = _task_data(task, full=not args.summary)
-    text = f"{task.id} {task.status} {task.title}" if args.summary else task.body
+    text = _task_row(task) if args.summary else task.body
     if args.section:
         section = find_section(task.body, args.section)
         text = task.body[section.body_start:section.end].strip()
@@ -145,8 +149,11 @@ def cmd_task_resume(args: argparse.Namespace) -> int:
     else:
         candidates = [task for task in load_tasks(root) if task.status in OPEN_STATUSES]
         if len(candidates) != 1:
+            text = "No live Tasks."
+            if candidates and not args.json:
+                text = "Select a Task by ID.\n" + "\n".join(map(_task_row, candidates))
             return _emit(args, {"task": None, "candidates": [_task_data(task) for task in candidates]},
-                         text="Select a Task by ID." if candidates else "No live Tasks.")
+                         text=text)
         task = candidates[0]
     handoff = task_handoff_body(task)
     data = {"task": _task_data(task, full=args.full), "handoff": handoff}
