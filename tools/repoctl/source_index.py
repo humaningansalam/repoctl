@@ -21,6 +21,7 @@ INDEX_SCHEMA = "repoctl.source-index"
 INDEX_VERSION = 1
 _TERM_BATCH_CHARS = 64 * 1024
 _TERM_SEPARATOR = re.compile(rf"[\s{re.escape(string.punctuation)}]")
+_WORD = re.compile(r"[^\W_]+")
 
 
 @dataclass(frozen=True)
@@ -44,11 +45,41 @@ class SourceText:
         return self.terms.total()
 
 
+def _split_camel_case(text: str) -> str:
+    text = re.sub(r"([A-Z])([A-Z][a-z])", r"\1 \2", text)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+
+
 def tokenize(text: str) -> list[str]:
     """Unicode words, with snake_case and CamelCase identifier boundaries."""
-    text = re.sub(r"([A-Z])([A-Z][a-z])", r"\1 \2", text)
-    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
-    return re.findall(r"[^\W_]+", text.casefold())
+    return _WORD.findall(_split_camel_case(text).casefold())
+
+
+def source_span(text: str, expanded: str, start: int, end: int) -> tuple[int, int]:
+    """Map a folded span back through case-fold expansions and CamelCase spaces."""
+    if text is expanded and text.isascii():
+        return start, end
+    source_index = folded_index = 0
+    source_start = 0
+    for character in expanded:
+        next_folded_index = folded_index + len(character.casefold())
+        if folded_index <= start < next_folded_index:
+            source_start = source_index
+        # CamelCase splitting only inserts spaces between adjacent letters or digits.
+        if character == text[source_index]:
+            source_index += 1
+        if next_folded_index >= end:
+            break
+        folded_index = next_folded_index
+    return source_start, source_index
+
+
+def first_token_span(text: str, terms: set[str]) -> tuple[int, int]:
+    expanded = _split_camel_case(text)
+    for match in _WORD.finditer(expanded.casefold()):
+        if match[0] in terms:
+            return source_span(text, expanded, *match.span())
+    return 0, 0
 
 
 def _count_source_terms(path: str, text: str) -> Counter[str]:

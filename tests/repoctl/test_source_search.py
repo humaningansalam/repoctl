@@ -205,6 +205,26 @@ def test_identifier_in_source_ranks_above_split_words_and_longer_identifiers(tmp
     assert overlaid["results"][0]["path"] == "docs/evidence/run.log"
 
 
+def test_search_bounds_long_snippets_around_source_matches(tmp_path: Path) -> None:
+    target = _repository(tmp_path)
+    padding = "ß" * 3_000
+    for query, match, prefix in (
+        ("NIGHT_DATA", "NIGHT_DATA = 1", "NIGHT_DATA_EXTRA "),
+        ("STRASSE NEEDLE", "Straße needle", ""),
+        ("STRASSE_VALUE", "StraßeValue", ""),
+    ):
+        _write(tmp_path, "repos/app.py", f"header\n{padding}\n{prefix}{padding} {match} {padding}\n{padding}\nfooter\n")
+        data, problems = search_sources(tmp_path, target=target, query=query, limit=1)
+        assert not problems
+        result = data["results"][0]
+        assert (result["line_start"], result["line_end"]) == (1, 5)
+        header, before, hit, after, footer = result["snippet"].splitlines()
+        assert (header, footer) == ("header", "footer")
+        assert match in hit and hit.startswith("…") and hit.endswith("…")
+        assert before.endswith("…") and after.endswith("…")
+        assert max(map(len, (before, hit, after))) <= 240
+
+
 def test_unreadable_source_reports_partial_coverage(tmp_path: Path, monkeypatch) -> None:
     target = _repository(tmp_path)
     _write(tmp_path, "repos/readable.py", "needle = True\n")

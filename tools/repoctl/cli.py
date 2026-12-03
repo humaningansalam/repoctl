@@ -479,7 +479,9 @@ def build_parser() -> argparse.ArgumentParser:
     selector.add_argument("--route", help="HTTP route literal")
     selector.add_argument("--symbol", help="symbol name")
     workflow.add_argument("--in-file", default="", help="entrypoint file relative to the repository or its workspace")
-    search = command(graph, "search", "graph.search", cmd_graph_search, "Search project source and documents outside workspace Task and Knowledge records.")
+    search = command(graph, "search", "graph.search", cmd_graph_search,
+                     "Search project source and documents outside workspace Task and Knowledge records. "
+                     "Long lines show a clipped preview.")
     scope(search)
     search.add_argument("query", help="search text")
     search.add_argument("--limit", type=int, default=20, help="maximum results; -1 means all")

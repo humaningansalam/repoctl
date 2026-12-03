@@ -10,9 +10,11 @@ from typing import Any
 from .io import Problem
 from .repositories import RepoTarget
 from .source_index import (
-    collect_source_files, file_signature, open_source_index,
-    read_source, source_index_path, tokenize,
+    collect_source_files, file_signature, first_token_span, open_source_index,
+    read_source, source_index_path, source_span, tokenize,
 )
+
+_SNIPPET_LINE_LIMIT = 240
 
 
 def _path_match(path: str, query: str, target: RepoTarget) -> str:
@@ -27,6 +29,28 @@ def _path_match(path: str, query: str, target: RepoTarget) -> str:
     return "terms"
 
 
+def _match_span(line: str, terms: set[str], folded: str, identifier: re.Pattern[str] | None) -> tuple[int, int]:
+    if identifier and (match := identifier.search(line)):
+        return match.span()
+    start = line.casefold().find(folded)
+    if folded and start != -1:
+        return source_span(line, line, start, start + len(folded))
+    return first_token_span(line, terms)
+
+
+def _clip_line(line: str, match: tuple[int, int]) -> str:
+    width = _SNIPPET_LINE_LIMIT - 2
+    start, end = match
+    center = start + min(end - start, width) // 2
+    left = center - width // 2
+    right = left + width
+    if left <= 0:
+        return line[:_SNIPPET_LINE_LIMIT - 1] + "…"
+    if right >= len(line):
+        return "…" + line[-(_SNIPPET_LINE_LIMIT - 1):]
+    return "…" + line[left:right] + "…"
+
+
 def _snippet(text: str, terms: set[str], query: str, identifier: re.Pattern[str] | None) -> tuple[int, int, str]:
     lines = text.splitlines()
     if not lines:
@@ -39,7 +63,12 @@ def _snippet(text: str, terms: set[str], query: str, identifier: re.Pattern[str]
     )
     best = -max(matches)[-1]
     start, end = max(0, best - 2), min(len(lines), best + 3)
-    return start + 1, end, "\n".join(lines[start:end])
+    preview = lines[start:end]
+    for offset, line in enumerate(preview):
+        if len(line) > _SNIPPET_LINE_LIMIT:
+            match = _match_span(line, terms, folded, identifier) if start + offset == best else (0, 0)
+            preview[offset] = _clip_line(line, match)
+    return start + 1, end, "\n".join(preview)
 
 
 def _search(
