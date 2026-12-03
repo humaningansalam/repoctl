@@ -4,17 +4,14 @@ repoctl manages Markdown Tasks, searches project source and stores authored Know
 
 ## Run from Git
 
-Python 3.11 or newer is required. Core commands use the standard library.
-
-```sh
-./scripts/repoctl --help
-```
-
-The launcher uses the checkout's `.venv` when present, otherwise `python3`. Set `PYTHON` to select an interpreter. Install development dependencies and optional structural analyzers with:
+Python 3.11 or newer is required. Prepare the checkout's environment:
 
 ```sh
 uv sync --locked --extra structural
+./scripts/repoctl --help
 ```
+
+The launcher uses the checkout's `.venv` when present, otherwise `python3`. Set `PYTHON` to select an interpreter. The `structural` extra installs optional language analyzers. After updating the Git checkout, run the same `uv sync` command to synchronize its dependencies.
 
 Commands discover the workspace by walking upward from the current directory to the nearest `docs/tasks/`, `docs/repoctl.json` or Git boundary. Select a directory explicitly with `--workspace-root` or `REPOCTL_WORKSPACE_ROOT`. For example, from a workspace beside the repoctl checkout:
 

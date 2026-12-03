@@ -5,6 +5,8 @@ import json
 from hashlib import sha256
 from pathlib import Path
 
+import pytest
+
 from tools.repoctl.cli import main
 
 
@@ -124,7 +126,8 @@ def test_backlog_duplicate_raw_blocks_cannot_be_removed_by_ambiguous_id(tmp_path
     assert error["problems"][0]["code"] == "duplicate_backlog_id"
 
 
-def test_backlog_markdown_body_roundtrip_preserves_board_sections(tmp_path: Path, monkeypatch, capsys) -> None:
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_backlog_markdown_body_roundtrip_preserves_board_sections(tmp_path: Path, monkeypatch, capsys, newline: str) -> None:
     write_workspace(tmp_path)
     board = tmp_path / "docs/BOARD.md"
     original = (
@@ -132,7 +135,8 @@ def test_backlog_markdown_body_roundtrip_preserves_board_sections(tmp_path: Path
         "## Backlog\n\n- Existing item\n  Keep its notes.\n\n"
         "## Notes\n\nKeep the other section.\n"
     )
-    board.write_text(original, encoding="utf-8")
+    original = original.replace("\n", newline)
+    board.write_bytes(original.encode("utf-8"))
     body = tmp_path / "body.md"
     body.write_text(
         "Motivation.\n\n## Details\n\n- First step\n  - Nested step\n\n"
@@ -148,14 +152,14 @@ def test_backlog_markdown_body_roundtrip_preserves_board_sections(tmp_path: Path
 
     assert main(["backlog", "add", "Cache expiry", "--body-file", str(body), "--json"]) == 0
     added = json.loads(capsys.readouterr().out)["data"]["item"]
-    assert added["raw"] == expected
+    assert added["raw"] == expected.replace("\n", newline)
 
     assert main(["backlog", "show", added["id"], "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["data"]["item"] == added
 
     assert main(["backlog", "remove", added["id"], "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["data"]["item"] == added
-    assert board.read_text(encoding="utf-8") == original
+    assert board.read_bytes() == original.encode("utf-8")
 
 
 def test_backlog_reads_existing_nested_headings_without_changing_neighbors(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -185,3 +189,65 @@ def test_backlog_reads_existing_nested_headings_without_changing_neighbors(tmp_p
     assert main(["backlog", "remove", items[1]["id"], "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["data"]["item"] == items[1]
     assert board.read_text(encoding="utf-8") == before + after.lstrip("\n")
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize("final_newline", [False, True])
+def test_backlog_remove_fenced_item_preserves_neighbor_source(
+    tmp_path: Path, capsys, newline: str, final_newline: bool,
+) -> None:
+    board = tmp_path / "docs/BOARD.md"
+    board.parent.mkdir()
+    before = "# Board\n\n## Backlog\n\n".replace("\n", newline)
+    selected = "- Selected item\n\n  ```text\n  sample\n    ```\n\n".replace("\n", newline)
+    after = (
+        "- Neighbor\n  Keep neighbor.\n \t \n## Notes\n\n"
+        "Keep notes.\u2028Keep this on the same source line.  "
+        + ("\n" if final_newline else "")
+    ).replace("\n", newline)
+    original = before + selected + after
+    board.write_bytes(original.encode("utf-8"))
+    argv = ["--workspace-root", str(tmp_path), "backlog"]
+
+    assert main([*argv, "list", "--json"]) == 0
+    listing = json.loads(capsys.readouterr().out)
+    assert listing["ok"] is True
+    items = listing["data"]["items"]
+    assert [item["title"] for item in items] == ["Selected item", "Neighbor"]
+    expected_raw = selected.rstrip("\r\n")
+    assert items[0]["raw"] == expected_raw
+    assert items[0]["id"] == "BL-" + sha256(expected_raw.encode("utf-8")).hexdigest()[:12]
+    assert (items[0]["line_start"], items[0]["line_end"]) == (5, 9)
+
+    assert main([*argv, "show", items[0]["id"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["item"] == items[0]
+    assert board.read_bytes() == original.encode("utf-8")
+
+    assert main([*argv, "remove", items[0]["id"], "--json"]) == 0
+    removed = json.loads(capsys.readouterr().out)
+    assert removed["ok"] is True
+    assert removed["data"]["item"] == items[0]
+    assert board.read_bytes() == (before + after).encode("utf-8")
+
+
+def test_backlog_add_preserves_unicode_characters_inside_physical_lines(tmp_path: Path, capsys) -> None:
+    board = tmp_path / "docs/BOARD.md"
+    board.parent.mkdir()
+    board.write_text("# Board\n\n## Backlog\n", encoding="utf-8")
+    body = tmp_path / "body.md"
+    body.write_bytes(
+        "alpha\u0085## Details\u2028- keep literal marker\r\n"
+        "next physical line\rlast physical line\n".encode("utf-8")
+    )
+    argv = ["--workspace-root", str(tmp_path), "backlog"]
+
+    assert main([*argv, "add", "Unicode body", "--body-file", str(body), "--json"]) == 0
+    added = json.loads(capsys.readouterr().out)["data"]["item"]
+    assert added["raw"] == (
+        "- Unicode body\n  alpha\u0085## Details\u2028- keep literal marker\n"
+        "  next physical line\n  last physical line"
+    )
+
+    assert main([*argv, "show", added["id"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["item"] == added
+    assert board.read_bytes().endswith((added["raw"] + "\n").encode("utf-8"))

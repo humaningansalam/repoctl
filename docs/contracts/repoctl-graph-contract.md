@@ -25,6 +25,8 @@ Search is read-only. It can scan current files without a saved index. When an in
 
 A resolved edge has supporting syntax or analyzer evidence. Unresolved and ambiguous relations retain the analyzer's candidates and reasons. Dynamic calls do not establish a target unless the provider resolves it. Each provider reports the files it analyzed, failed to analyze, or does not support.
 
+Client RPC ownership follows the active SQL FUNCTION definitions after CREATE/REPLACE/DROP events in source-path and line order; relationships between SQL migration files use definitions in preceding files.
+
 Graph queries report snapshot freshness. A stale snapshot still describes the earlier inputs; refresh it explicitly to analyze current source. Read failures are reported as unavailable inputs and never converted into a content hash.
 
 Workflow results report files and bytes actually read. Unreadable, malformed, or concurrently changed sources appear in `completeness.skipped_sources` with their reasons. Symbol queries include the selected files' failed or unsupported provider analysis in this coverage. Partial analysis cannot establish that a requested implementation is absent.

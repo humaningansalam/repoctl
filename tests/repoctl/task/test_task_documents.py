@@ -346,3 +346,71 @@ def test_task_sections_keep_nested_list_headings_in_the_authored_handoff(tmp_pat
     assert json.loads(capsys.readouterr().out)["data"]["body"] == handoff.strip()
     assert validate_tasks(load_tasks(tmp_path)) == []
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize("final_newline", [False, True])
+def test_handoff_html_example_keeps_the_actual_next_step(
+    tmp_path: Path, capsys, newline: str, final_newline: bool,
+) -> None:
+    from tools.repoctl.cli import main
+
+    handoff = (
+        "Read this literal example:\n\n"
+        "<pre>\n## Example heading\nexample only\n</pre>\n\n"
+        "Then continue the actual next step."
+    ).replace("\n", newline)
+    body = (
+        "Context\u2028continues\u0085on the same source line." + newline * 2
+        + "## Handoff <!-- authored label -->" + newline * 2 + handoff
+        + newline * 2 + "## Execution Log" + newline * 2 + "- Earlier work."
+        + (newline if final_newline else "")
+    )
+    task_id, path = task_fixture(tmp_path, body=body)
+    before = path.read_bytes()
+    argv = ["--workspace-root", str(tmp_path), "task"]
+
+    assert main([*argv, "resume", task_id, "--json"]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["ok"] is True
+    assert resumed["data"]["handoff"] == handoff
+    assert resumed["data"]["sections"] == ["Execution Log"]
+    assert resumed["warnings"] == []
+
+    assert main([*argv, "show", task_id, "--section", "Handoff", "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["ok"] is True
+    assert shown["data"]["body"] == handoff
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("heading,label", [
+    ("## Handoff ### ###", "Handoff ###"),
+    ("Handoff #\n---", "Handoff #"),
+    (
+        "## **Notes** [details](design.md) `<!-- literal -->` <!-- literal -->",
+        "**Notes** [details](design.md) `<!-- literal -->`",
+    ),
+    ("## Notes <!-- unclosed", "Notes <!-- unclosed"),
+])
+def test_task_section_labels_preserve_authored_text(
+    tmp_path: Path, capsys, heading: str, label: str,
+) -> None:
+    from tools.repoctl.cli import main
+
+    body = (
+        heading + "\n\nRead these authored notes.\n\n"
+        "## Handoff\n\nActual next step.\n"
+    )
+    task_id, path = task_fixture(tmp_path, body=body)
+    before = path.read_bytes()
+    argv = ["--workspace-root", str(tmp_path), "task"]
+
+    assert main([*argv, "resume", task_id, "--json"]) == 0
+    resumed = json.loads(capsys.readouterr().out)["data"]
+    assert resumed["handoff"] == "Actual next step."
+    assert resumed["sections"] == [label]
+
+    assert main([*argv, "show", task_id, "--section", label, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["body"] == "Read these authored notes."
+    assert path.read_bytes() == before
