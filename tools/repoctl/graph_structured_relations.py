@@ -15,7 +15,7 @@ from .graph_semantic_model import RpcInvocationFact, RpcInvocationStatus, RpcPar
 from .io import Problem
 
 
-STRUCTURED_RELATION_INPUT_VERSION = 7
+STRUCTURED_RELATION_INPUT_VERSION = 8
 STRUCTURED_EDGE_KIND = "USES_FILE"
 class StructuredRelationType(StrEnum):
     DOCKER_COPY_SOURCE = "docker_copy_source"
@@ -590,15 +590,18 @@ def build_structured_file_relations(
                     ),
                 )
 
-    for source, target, evidence in _resolve_sql_relations(sql_definitions, sql_references):
+    sql_paths = {path for path in supported_paths if _structured_file_kind(path) == "sql"}
+    failed_sql_paths = sql_paths & failed_paths
+    for source, target, evidence in _resolve_sql_relations(
+        sql_definitions, sql_references, failed_sql_paths=failed_sql_paths
+    ):
         add_relation(source, target, evidence)
 
-    sql_paths = {path for path in supported_paths if _structured_file_kind(path) == "sql"}
     rpc_resolutions = _resolve_dart_rpc_invocations(
         sql_lifecycle,
         dart_rpc_invocations,
         source_complete_paths=declared_dart_analyzed,
-        sql_lifecycle_complete=not bool(sql_paths & failed_paths),
+        sql_lifecycle_complete=not failed_sql_paths,
     )
     for fact, resolution in zip(dart_rpc_invocations, rpc_resolutions, strict=True):
         if resolution.outcome != RpcResolutionOutcome.LINKED or resolution.linked_target is None:
@@ -2904,6 +2907,8 @@ def _resolve_dart_rpc_invocations(
 def _resolve_sql_relations(
     definitions: list[_SqlFact],
     references: list[_SqlFact],
+    *,
+    failed_sql_paths: set[str],
 ) -> Iterable[tuple[str, str, StructuredRelationEvidence]]:
     groups: dict[tuple[object, ...], list[_SqlFact]] = {}
     names: dict[tuple[_SqlObjectKind, str], set[tuple[str, ...]]] = {}
@@ -2916,6 +2921,14 @@ def _resolve_sql_relations(
         values.sort(key=lambda item: (item.path, item.line))
 
     for reference in references:
+        # Missing SQL may add another owner or another unqualified identity.
+        # Qualified SQL references only consider definitions in earlier files.
+        if failed_sql_paths and (
+            reference.operation == _SqlOperation.CLIENT_RPC
+            or len(reference.identity.parts) == 1
+            or any(path < reference.path for path in failed_sql_paths)
+        ):
+            continue
         identity_keys: set[tuple[str, ...]]
         if len(reference.identity.parts) > 1:
             identity_keys = {reference.identity.key}

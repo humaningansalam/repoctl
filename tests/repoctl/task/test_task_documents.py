@@ -312,3 +312,37 @@ def test_authored_task_filename_has_no_special_template_semantics(tmp_path: Path
     assert {task.id for task in load_tasks(tmp_path)} == {task_id, "authored-task"}
     assert resolve_task(tmp_path, task_id).path == path
     assert resolve_task(tmp_path, "authored-task").path == authored
+
+
+@pytest.mark.parametrize("marker", ["-", "1."])
+def test_task_sections_keep_nested_list_headings_in_the_authored_handoff(tmp_path: Path, capsys, marker: str) -> None:
+    from tools.repoctl.cli import main
+
+    indent = " " * (len(marker) + 1)
+    handoff = (
+        f"{marker} Continue the investigation.\n"
+        "lazy paragraph continuation\n"
+        f"{indent}## Details\n{indent}Read the existing implementation.\n\n"
+        f"{indent}- Check the callers.\n{indent}  - Keep their current behavior.\n\n"
+        f"{indent}## Handoff\n{indent}This is a nested heading.\n"
+        f"\n{indent}```html\n{indent}<!-- example only\n{indent}```\n"
+    )
+    body = (
+        "## Handoff\n\n" + handoff
+        + "\n## Execution Log\n\n- Earlier work.\n\n"
+        "An ordinary paragraph ends the list.\n\n  ## Notes\n\nKeep these notes.\n"
+        "\n* * *\n\n  ## Result\n\nKeep this final section.\n"
+    )
+    task_id, path = task_fixture(tmp_path, body=body)
+    before = path.read_bytes()
+    argv = ["--workspace-root", str(tmp_path), "task"]
+
+    assert main([*argv, "resume", task_id, "--json"]) == 0
+    resumed = json.loads(capsys.readouterr().out)["data"]
+    assert resumed["handoff"] == handoff.strip()
+    assert resumed["sections"] == ["Execution Log", "Notes", "Result"]
+
+    assert main([*argv, "show", task_id, "--section", "Handoff", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["body"] == handoff.strip()
+    assert validate_tasks(load_tasks(tmp_path)) == []
+    assert path.read_bytes() == before

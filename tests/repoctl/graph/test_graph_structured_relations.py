@@ -335,6 +335,41 @@ def test_structured_sql_relations_preserve_identity_scope_and_unique_ownership(t
     assert not [row for row in rows if row[0] in {"client.ts", "sql/cte.sql"}]
 
 
+def test_sql_parse_failure_does_not_make_ambiguous_ownership_unique(tmp_path: Path) -> None:
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    definition = "CREATE TABLE public.jobs (id integer);\n"
+    qualified_reference = "INSERT INTO public.jobs (id) VALUES (1);\n"
+    (repo / "a.sql").write_text(definition, encoding="utf-8")
+    (repo / "aa.sql").write_text(qualified_reference, encoding="utf-8")
+    (repo / "ab.sql").write_text("INSERT INTO jobs (id) VALUES (1);\n", encoding="utf-8")
+    duplicate = repo / "b.sql"
+    duplicate.write_text(definition, encoding="utf-8")
+    (repo / "c.sql").write_text(qualified_reference, encoding="utf-8")
+    (repo / "common.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (repo / "run.sh").write_text("source ./common.sh\n", encoding="utf-8")
+
+    _materialize(tmp_path)
+    rows = _structured_edge_rows(tmp_path)
+    assert ("aa.sql", "a.sql", {"sql_schema_dependency"}) in rows
+    assert ("ab.sql", "a.sql", {"sql_schema_dependency"}) in rows
+    assert not [row for row in rows if row[0] == "c.sql"]
+
+    duplicate.write_text(definition + "SELECT 'unterminated\n", encoding="utf-8")
+    _materialize(tmp_path)
+    rows = _structured_edge_rows(tmp_path)
+
+    assert not [row for row in rows if row[0] in {"ab.sql", "c.sql"}]
+    assert ("aa.sql", "a.sql", {"sql_schema_dependency"}) in rows
+    assert ("run.sh", "common.sh", {"shell_source_file"}) in rows
+    snapshot = json.loads((tmp_path / ".repoctl-state/graph/main/snapshot.json").read_text(encoding="utf-8"))
+    coverage = snapshot["completeness"]["provider_coverage"]["structured_relations"]
+    assert coverage["status"] == "partial"
+    assert coverage["failed_paths"] == ["b.sql"]
+    assert {"a.sql", "aa.sql", "ab.sql", "c.sql", "common.sh", "run.sh"} <= set(coverage["analyzed_paths"])
+
+
 def test_structured_yaml_relations_require_schema_locations_and_working_directory(tmp_path: Path) -> None:
     write_workspace(tmp_path)
     repo = tmp_path / "repos"

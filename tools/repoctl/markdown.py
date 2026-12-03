@@ -101,11 +101,24 @@ def _without_comments(line: str, in_comment: bool) -> tuple[str, bool]:
     return line, in_comment
 
 
-def _heading_ranges(text: str) -> list[tuple[str, int, int]]:
-    ranges: list[tuple[str, int, int]] = []
+def _paragraph_text(line: str) -> bool:
+    """Whether a nonempty line can continue the current list paragraph."""
+    return bool(line.strip()) and not (
+        re.match(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|>|\x60{3,}|~{3,}|(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$))", line)
+        or re.fullmatch(r" {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,}|=+ *)", line)
+    )
+
+
+def _scan_ranges(text: str) -> tuple[list[tuple[str, int, int]], list[tuple[int, int]]]:
+    """Find document H2 headings and outer list items using the same boundaries."""
+    headings: list[tuple[str, int, int]] = []
+    items: list[tuple[int, int]] = []
     offset = 0
     fence_char, fence_length = "", 0
     in_comment = False
+    list_start: int | None = None
+    list_indent = 0
+    paragraph_open = False
     for line in text.splitlines(keepends=True):
         if fence_char:
             close = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", line.rstrip("\r\n"))
@@ -114,25 +127,59 @@ def _heading_ranges(text: str) -> list[tuple[str, int, int]]:
             offset += len(line)
             continue
         visible, in_comment = _without_comments(line, in_comment)
+        expanded = visible.expandtabs(4).rstrip("\r\n")
+        indentation = len(expanded) - len(expanded.lstrip(" "))
+        if list_start is not None and line.strip() and indentation < list_indent:
+            if not (paragraph_open and _paragraph_text(expanded)):
+                items.append((list_start, offset))
+                list_start = None
+                paragraph_open = False
+        if list_start is None:
+            item = re.match(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])( +|$)", expanded)
+            rule = re.fullmatch(r" {0,3}(?:(?:\* *){3,}|(?:- *){3,})", expanded)
+            if item and not rule:
+                padding = len(item.group(1))
+                list_start = offset
+                list_indent = item.start(1) + (padding if 1 <= padding <= 4 else 1)
+                content = expanded[item.end():]
+            else:
+                content = expanded
+        else:
+            content = expanded[list_indent:] if indentation >= list_indent else expanded
+            child = re.match(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])( +|$)", content)
+            if child:
+                content = content[child.end():]
+        if list_start is not None:
+            paragraph_open = _paragraph_text(content) and (paragraph_open or not content.startswith("    "))
         marker = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", visible.rstrip("\r\n"))
         if marker:
             sequence = marker.group(1)
             fence_char, fence_length = sequence[0], len(sequence)
+            paragraph_open = False
             offset += len(line)
             continue
-        heading = re.match(r"^ {0,3}##[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$", visible.rstrip("\r\n"))
-        if heading:
-            ranges.append(("## " + heading.group(1).strip(), offset, offset + len(line)))
+        if list_start is None:
+            heading = re.match(r"^ {0,3}##[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$", visible.rstrip("\r\n"))
+            if heading:
+                headings.append(("## " + heading.group(1).strip(), offset, offset + len(line)))
         offset += len(line)
-    return ranges
+    if list_start is not None:
+        items.append((list_start, len(text)))
+    return headings, items
 
 
 def section_ranges(text: str) -> list[SectionRange]:
-    headings = _heading_ranges(text)
+    headings, _items = _scan_ranges(text)
     return [
         SectionRange(heading, start, body_start, headings[index + 1][1] if index + 1 < len(headings) else len(text))
         for index, (heading, start, body_start) in enumerate(headings)
     ]
+
+
+def list_item_ranges(text: str) -> list[tuple[int, int]]:
+    """Return source ranges for outer list items, including their continuations."""
+    _headings, items = _scan_ranges(text)
+    return items
 
 
 def find_section(text: str, heading: str) -> SectionRange:

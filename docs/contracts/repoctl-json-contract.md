@@ -38,7 +38,7 @@ Task identity includes `id`, `title`, `status`, `path`, `repo_id` and `parent`. 
 | `task resume` | The single live Task, or `task: null` and a `candidates` list |
 | `task create`, `start`, `block`, `finish`, `cancel` | `task_id`, resulting `path` and `status` |
 
-For a selected Task, compact `task resume --json` lists the uniquely named level-two sections in document order, omitting the Handoff when its text is already returned. Read an entry with `task show <ID> --section <HEADING>`. Use `task resume <ID> --full` to read the whole Markdown document, including frontmatter and repeated sections. With repeated Handoff sections, `--full` returns the complete body, sets `handoff` to `null` and includes a `duplicate_section` warning instead of selecting one section.
+For a selected Task, compact `task resume --json` lists the uniquely named document-level `##` sections in document order, omitting the Handoff when its text is already returned. Headings inside list items stay within the containing section. Read an entry with `task show <ID> --section <HEADING>`. Use `task resume <ID> --full` to read the whole Markdown document, including frontmatter and repeated sections. With repeated Handoff sections, `--full` returns the complete body, sets `handoff` to `null` and includes a `duplicate_section` warning instead of selecting one section.
 
 Task statuses are `todo`, `doing`, `blocked`, `done` and `canceled`. Finishing and canceling update the selected document in place. Task selection reads `docs/tasks/` and `docs/archive/tasks/`; location does not determine status. Parent and dependency fields describe relationships; each Task changes status independently.
 

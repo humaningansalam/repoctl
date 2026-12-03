@@ -221,6 +221,43 @@ def test_successfully_read_empty_source_can_report_not_found(tmp_path) -> None:
     assert result["completeness"]["skipped_sources"] == []
 
 
+def test_symbol_workflow_distinguishes_failed_analysis_from_missing_symbols(tmp_path, capsys) -> None:
+    _build(tmp_path, {
+        "broken.py": "def present_symbol():\n    return 1\n\ndef unfinished(\n",
+        "healthy.py": "def healthy():\n    return 2\n",
+    })
+    for scope in [[], ["--in-file", "broken.py"]]:
+        code, data = run_json(tmp_path, capsys, "graph", "workflow",
+                              "--symbol", "present_symbol", *scope)
+        assert code == 0
+        assert data["data"]["freshness"]["status"] == "current"
+        result = data["data"]["result"]
+        assert result["status"] == "partial"
+        assert result["stages"]["implementation"] == []
+        assert result["completeness"]["source_scan_complete"] is False
+        assert result["completeness"]["skipped_sources"] == [
+            {"path": "broken.py", "reason": "symbol_analysis_failed"},
+        ]
+        assert result["completeness"]["files_scanned"] == 0
+        assert result["warnings"]
+
+    code, data = run_json(tmp_path, capsys, "graph", "workflow",
+                          "--symbol", "absent", "--in-file", "healthy.py")
+    assert code == 0
+    assert data["data"]["result"]["status"] == "not_found"
+    assert data["data"]["result"]["completeness"]["skipped_sources"] == []
+
+
+def test_symbol_workflow_reports_unsupported_analysis(tmp_path) -> None:
+    repo, snapshot = _build(tmp_path, {"script.sh": "#!/bin/sh\necho ready\n"})
+    result = _query(repo, snapshot, symbol="absent", in_file="script.sh")
+    assert result["status"] == "partial"
+    assert result["completeness"]["skipped_sources"] == [
+        {"path": "script.sh", "reason": "symbol_analysis_unsupported"},
+    ]
+    assert result["completeness"]["source_scan_complete"] is False
+
+
 def test_python_tree_is_shared_by_route_candidates_and_test_inspection(tmp_path, monkeypatch) -> None:
     sources = {
         "api.py": "@router.get('/run')\ndef handler():\n    return current_app.engine.run()\n",
