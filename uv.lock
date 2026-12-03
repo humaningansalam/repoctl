@@ -65,7 +65,7 @@ wheels = [
 
 [[package]]
 name = "repoctl"
-version = "2.0.3"
+version = "2.0.4"
 source = { virtual = "." }
 
 [package.optional-dependencies]
