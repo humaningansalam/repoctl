@@ -277,17 +277,20 @@ def _knowledge_input_records(
     target: RepoTarget,
     *,
     previous: dict[str, dict[str, Any]] | None = None,
-) -> list[dict[str, object]]:
+) -> tuple[list[dict[str, object]], list[Problem]]:
     previous = previous or {}
     records: list[dict[str, object]] = []
-    knowledge_records, _problems = knowledge_records_for_graph(root, repo_id=target.id)
+    knowledge_records, problems = knowledge_records_for_graph(root, repo_id=target.id)
     for record in knowledge_records:
         record_id = str(record.get("id") or "")
         if record_id:
             relative = f"docs/knowledge/records/{record_id}.json"
             records.append(_path_record(root / relative, logical_path=relative, previous=previous.get(relative)))
     by_path = {str(record.get("path") or ""): record for record in records if str(record.get("path") or "")}
-    return [by_path[path] for path in sorted(by_path)]
+    return [by_path[path] for path in sorted(by_path)], [
+        Problem("warning", "graph_knowledge_unavailable", problem.message, problem.path, problem.code)
+        for problem in problems
+    ]
 
 
 def _provider_units(provider: str, target: RepoTarget, paths: set[str]) -> dict[str, str]:
@@ -316,6 +319,7 @@ def collect_graph_inputs(
     tuple[list[ImportResolution], dict[str, object]],
     dict[str, Any],
     dict[str, Any],
+    list[Problem],
 ]:
     previous_manifest = previous_manifest or {}
     previous_file_records = previous_manifest.get("file_records") if isinstance(previous_manifest.get("file_records"), dict) else {}
@@ -401,7 +405,7 @@ def collect_graph_inputs(
         }
 
     previous_knowledge_records = previous_manifest.get("knowledge_input_records") if isinstance(previous_manifest.get("knowledge_input_records"), dict) else {}
-    knowledge_records = _knowledge_input_records(
+    knowledge_records, knowledge_problems = _knowledge_input_records(
         root,
         target,
         previous={str(path): value for path, value in previous_knowledge_records.items() if isinstance(value, dict)},
@@ -440,7 +444,7 @@ def collect_graph_inputs(
     return index_result, provider_entries, import_result, state, {
         "changed_paths": sorted(changed_paths),
         "full_reindex": full_reindex,
-    }
+    }, knowledge_problems
 
 
 def _state_dir(root: Path, target: RepoTarget, *, state_root: Path | None = None) -> Path:
@@ -1200,11 +1204,12 @@ def _collect_graph_freshness(
         if path in current_classifications
     }
     previous_knowledge_records = manifest.get("knowledge_input_records") if isinstance(manifest.get("knowledge_input_records"), dict) else {}
-    knowledge_records = _knowledge_input_records(
+    knowledge_records, knowledge_problems = _knowledge_input_records(
         root,
         target,
         previous={str(path): value for path, value in previous_knowledge_records.items() if isinstance(value, dict)},
     )
+    problems.extend(knowledge_problems)
     current_root_fingerprints = {
         str(record.get("path") or ""): _knowledge_input_fingerprint(record)
         for record in knowledge_records
@@ -1569,7 +1574,10 @@ def materialize_graph(
             previous_snapshot = materialized.snapshot
             previous_provider_results = materialized.provider_results
     try:
-        index_result, provider_entries, import_result, current, index_update = collect_graph_inputs(
+        (
+            index_result, provider_entries, import_result,
+            current, index_update, knowledge_problems,
+        ) = collect_graph_inputs(
             root,
             target=target,
             previous_manifest=previous_manifest,
@@ -1594,7 +1602,7 @@ def materialize_graph(
             "provider_result_digests": previous_manifest.get("provider_result_digests", {}),
         }
         atomic_write(state_dir / "manifest.json", json.dumps(reused_manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-        return previous_snapshot, source_problems, {
+        return previous_snapshot, [*knowledge_problems, *source_problems], {
             "repository": target.to_dict(),
             "materialization": {
                 "status": "reused",

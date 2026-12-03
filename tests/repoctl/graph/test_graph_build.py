@@ -9,7 +9,11 @@ from tools.repoctl.code_index import CodeIndexEntry
 from tools.repoctl.cli import main
 from tools.repoctl.graph import build_graph
 from tools.repoctl.graph_model import canonical_json, file_id, import_ref_id
-from tools.repoctl.graph_store import load_materialized_graph, materialize_graph
+from tools.repoctl.graph_store import (
+    graph_materialization_freshness,
+    load_materialized_graph,
+    materialize_graph,
+)
 from tools.repoctl.repositories import RepoTarget, require_repo_target
 from tools.repoctl.io import Problem
 from tests.repoctl.workspace.test_check import write_workspace
@@ -262,6 +266,70 @@ def test_graph_materialization_invalidates_importers_when_module_identity_become
         and edge.from_id == file_id("main", "consumer.py")
         for edge in second.edges
     )
+
+
+def test_graph_reuse_reports_current_knowledge_read_problems(tmp_path: Path) -> None:
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    (repo / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    target = require_repo_target(tmp_path, repo_id="main")
+    first, problems, _ = materialize_graph(tmp_path, target=target)
+    assert first is not None and not problems
+
+    broken = tmp_path / "docs/knowledge/records/broken.json"
+    broken.parent.mkdir(parents=True, exist_ok=True)
+    broken.write_text("{", encoding="utf-8")
+    for rebuild in (False, True, False):
+        snapshot, problems, meta = materialize_graph(tmp_path, target=target, rebuild=rebuild)
+        assert snapshot is not None
+        assert meta["materialization"]["status"] == ("rebuilt" if rebuild else "reused")
+        assert [(p.severity, p.code, p.path, p.cause_code) for p in problems] == [
+            ("warning", "graph_knowledge_unavailable", "docs/knowledge/records/broken.json", "knowledge_record_unreadable")
+        ]
+
+    broken.unlink()
+    snapshot, problems, meta = materialize_graph(tmp_path, target=target)
+    assert snapshot is not None and not problems
+    assert meta["materialization"]["status"] == "reused"
+
+
+def test_graph_freshness_reports_current_knowledge_read_problems(tmp_path: Path, monkeypatch, capsys) -> None:
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    (repo / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    target = require_repo_target(tmp_path, repo_id="main")
+    _materialize(tmp_path)
+
+    broken = tmp_path / "docs/knowledge/records/broken.json"
+    broken.parent.mkdir(parents=True, exist_ok=True)
+    broken.write_text("{", encoding="utf-8")
+    freshness, problems = graph_materialization_freshness(tmp_path, target=target)
+    assert freshness["status"] == "current"
+    assert [problem.code for problem in problems] == ["graph_knowledge_unavailable"]
+    loaded, load_problems, meta = load_materialized_graph(tmp_path, target=target, with_freshness=True)
+    assert loaded is not None and not load_problems
+    assert meta["freshness_problems"] == [problem.to_dict() for problem in problems]
+
+    monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
+    assert main(["graph", "query", "--file", "app.py", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [warning["code"] for warning in payload["warnings"]].count("graph_knowledge_unavailable") == 1
+
+    broken.write_text(json.dumps({
+        "id": "broken", "repo_id": "main", "claim": "Recovered knowledge",
+        "applies_to": {"paths": ["app.py"]},
+    }), encoding="utf-8")
+    freshness, problems = graph_materialization_freshness(tmp_path, target=target)
+    assert not problems
+    assert freshness["knowledge_input_changed"] is True
+    updated, problems, _ = materialize_graph(tmp_path, target=target)
+    assert updated is not None and not problems
+    assert any(node.kind == "knowledge" and node.id == "knowledge:broken" for node in updated.nodes)
+    reused, problems, meta = materialize_graph(tmp_path, target=target)
+    assert reused is not None and not problems
+    assert meta["materialization"]["status"] == "reused"
 
 
 def test_graph_materialization_reuses_unchanged_inputs(tmp_path: Path) -> None:

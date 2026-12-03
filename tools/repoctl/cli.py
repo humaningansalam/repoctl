@@ -155,7 +155,14 @@ def cmd_task_resume(args: argparse.Namespace) -> int:
             return _emit(args, {"task": None, "candidates": [_task_data(task) for task in candidates]},
                          text=text)
         task = candidates[0]
-    handoff = task_handoff_body(task)
+    warnings: list[Problem] = []
+    try:
+        handoff = task_handoff_body(task)
+    except RepoctlError as error:
+        if not args.full or error.code != "duplicate_section":
+            raise
+        handoff = None
+        warnings.append(Problem("warning", error.code, str(error), task.rel_path))
     data = {"task": _task_data(task, full=args.full), "handoff": handoff}
     heading = f"{task.id} {task.title}"
     if task.status == "blocked":
@@ -167,9 +174,9 @@ def cmd_task_resume(args: argparse.Namespace) -> int:
             headings = Counter(section.heading for section in section_ranges(task.body))
             data["sections"] = [name.removeprefix("## ") for name, count in headings.items()
                                 if count == 1 and not (name == "## Handoff" and handoff)]
-        return _emit(args, data)
+        return _emit(args, data, warnings=warnings)
     if args.full:
-        return _emit(args, data, text=task.source_text, verbatim=True)
+        return _emit(args, data, warnings=warnings, text=task.source_text, verbatim=True)
     return _emit(args, data, text=f"{heading}\n\n{handoff or task.body}")
 
 

@@ -201,7 +201,10 @@ def prepare_task_create(
         fields["started_at"] = utc_stamp()
     if depends_on:
         fields["depends_on"] = list(depends_on)
-    front = "---\n" + "".join(f"{key}: {json.dumps(value, ensure_ascii=False)}\n" for key, value in fields.items()) + "---\n"
+    front = "---\n" + "".join(
+        f"{key}: {json.dumps(value, ensure_ascii=False).translate(_SCALAR_ESCAPES)}\n"
+        for key, value in fields.items()
+    ) + "---\n"
     return TaskEdit(
         task_id, f"docs/tasks/{task_id}--{slug}.md",
         front + (f"\n# {title}\n" if body is None else body),
