@@ -13,10 +13,9 @@ from uuid import uuid4
 
 from .io import Problem, RepoctlError, publish_text
 from .markdown import (
-    bullet_item_ranges, escape_inline_text, parse_frontmatter, plain_text_block, record_section_entry,
+    escape_inline_text, parse_frontmatter, plain_text_block, record_section_entry,
     replace_frontmatter_line, section_body, section_ranges,
 )
-from .repositories import load_workspace_settings
 
 OPEN_STATUSES = {"todo", "doing", "blocked"}
 CLOSED_STATUSES = {"done", "canceled"}
@@ -206,44 +205,12 @@ class TaskEdit:
     original_text: str | None = None
 
 
-def _legacy_task_authority(root: Path, edit: TaskEdit) -> str | None:
-    if _declares_v1_contract(root):
-        return "docs/template-contract.json"
-    if edit.original_text is None or not re.fullmatch(r"T-[0-9]{14}Z", edit.task_id):
-        return None
-    if load_workspace_settings(root).get("task_lifecycle") == "markdown":
-        return None
-    state_path = f"docs/tasks/.repoctl-state/{edit.task_id}.json"
-    state = _legacy_metadata(root / state_path)
-    if state.get("schema") == "repoctl.task.state" and state.get("task_id") == edit.task_id:
-        return state_path
-
-    if not re.fullmatch(rf"docs/tasks/{edit.task_id}--[a-z0-9]+(?:-[a-z0-9]+)*\.md", edit.path):
-        return None
-    try:
-        board = _read_text(root / "docs/BOARD.md")
-    except FileNotFoundError:
-        return None
-    registry_line = f"- {edit.path}"
-    if registry_line in board:
-        for section in section_ranges(board):
-            if section.heading == "## Board":
-                body = board[section.body_start:section.end]
-                if any(body[start:end].strip() == registry_line for start, end, _ in bullet_item_ranges(body)):
-                    return "docs/BOARD.md"
-    return None
-
-
 def apply_task_edit(root: Path, edit: TaskEdit) -> None:
-    authority = _legacy_task_authority(root, edit)
-    if authority:
-        message = (
-            "This workspace declares the v1 Task contract. Follow its Task instructions for changes."
-            if authority == "docs/template-contract.json" else
-            'This Task has Board lifecycle records. If the workspace now manages Tasks as Markdown, '
-            'set "task_lifecycle": "markdown" in docs/repoctl.json to use its 2.x lifecycle.'
+    if _declares_v1_contract(root):
+        raise RepoctlError(
+            "This workspace declares the v1 Task contract. Follow its Task instructions for changes.",
+            code="legacy_task_lifecycle", path="docs/template-contract.json",
         )
-        raise RepoctlError(message, code="legacy_task_lifecycle", path=authority)
     path = root / edit.path
     _contained_path(root, path)
     publish_text(path, edit.text, original_text=edit.original_text,
@@ -318,7 +285,7 @@ def _prepare_status_change(task: Task, status: str, *, note: str = "") -> TaskEd
         if status == "blocked":
             scalar = json.dumps(note, ensure_ascii=False)
             text = replace_frontmatter_line(text, "blocked_reason", scalar)
-        text = _record_lifecycle_note(text, note)
+        text = _record_lifecycle_note(text, note, status=status)
     return TaskEdit(task.id, task.rel_path, text, original)
 
 
@@ -338,11 +305,14 @@ def prepare_task_block(root: Path, task_id: str, *, reason: str = "") -> TaskEdi
     return _prepare_status_change(_open_task(root, task_id), "blocked", note=reason)
 
 
-def _record_lifecycle_note(text: str, message: str) -> str:
+def _record_lifecycle_note(text: str, message: str, *, status: str) -> str:
     message = re.sub(r"\r\n?|\n", "\n", message.strip("\r\n"))
-    entry = f"{utc_stamp()}: {plain_text_block(message)}"
+    heading = "Result" if status == "done" else "Execution Log"
+    entry = plain_text_block(message)
+    if status != "done":
+        entry = f"{utc_stamp()}: {entry}"
     _, body = parse_frontmatter(text)
-    return text[:len(text) - len(body)] + record_section_entry(body, "Execution Log", entry)
+    return text[:len(text) - len(body)] + record_section_entry(body, heading, entry)
 
 
 def task_handoff_body(task: Task) -> str | None:

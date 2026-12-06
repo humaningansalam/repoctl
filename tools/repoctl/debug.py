@@ -13,7 +13,7 @@ from .io import RepoctlError, _reject_symlinked_parent_chain, repoctl_lock
 from .repositories import REPO_ID_RE, load_workspace_settings
 
 
-JOURNAL = Path("docs/tasks/.repoctl-state/debug/events.jsonl")
+JOURNAL = Path(".repoctl-state/debug/events.jsonl")
 MAX_BYTES = 8 * 1024 * 1024
 MAX_REFS = 32
 SCHEMA = "repoctl.debug.event"

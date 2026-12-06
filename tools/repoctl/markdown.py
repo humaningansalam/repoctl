@@ -199,7 +199,10 @@ def find_section(text: str, heading: str) -> SectionRange:
 
 def section_body(text: str, heading: str) -> str:
     """Read authored section content without stripping meaningful indentation."""
-    section = find_section(text, heading)
+    return section_content(text, find_section(text, heading))
+
+
+def section_content(text: str, section: SectionRange) -> str:
     lines = source_lines(text[section.body_start:section.end])
     start, end = 0, len(lines)
     while start < end and not lines[start].strip(" \t\r\n"):

@@ -148,8 +148,27 @@ def cmd_task_show(args: argparse.Namespace) -> int:
     return _emit(args, data, text=text, verbatim=bool(args.section) or not args.summary)
 
 
-def cmd_task_resume(args: argparse.Namespace) -> int:
+def _emit_with_knowledge(args, root, data, text, *, task_id, repo_id, context, warnings=()):
     from .knowledge_records import knowledge_for_task
+    try:
+        knowledge, issues = knowledge_for_task(root, task_id=task_id, repo_id=repo_id, context=context)
+    except (OSError, UnicodeError, RepoctlError) as error:
+        return _emit(args, data, warnings=[*warnings, Problem("warning", "knowledge_unavailable", str(error))],
+                     text=text)
+    data["knowledge"] = knowledge
+    if not args.json and knowledge["records"]:
+        lines = []
+        for entry in knowledge["records"]:
+            source = entry["path"]
+            if entry.get("source_section"):
+                source += " § " + entry["source_section"]
+            suffix = "…" if entry["claim_truncated"] else ""
+            lines.append(f"- {entry['id']} ({source}): {entry['claim']}{suffix}")
+        text += "\n\nKnowledge\n" + "\n".join(lines)
+    return _emit(args, data, warnings=[*warnings, *issues], text=text)
+
+
+def cmd_task_resume(args: argparse.Namespace) -> int:
     from .markdown import section_ranges
     from .tasks import OPEN_STATUSES, load_tasks, resolve_task, task_handoff_body
     root = _root(args)
@@ -181,22 +200,29 @@ def cmd_task_resume(args: argparse.Namespace) -> int:
         heading += f"\nBlocked: {reason}" if reason else "\nBlocked"
     if args.full and not args.json:
         return _emit(args, data, warnings=warnings, text=task.source_text, verbatim=True)
-    knowledge, issues = knowledge_for_task(root, task_id=task.id, repo_id=task.repo_id,
-                                           context=f"{task.title}\n{handoff or ''}")
-    data["knowledge"] = knowledge
-    warnings.extend(issues)
-    if args.json:
-        if not args.full:
-            headings = Counter(section.heading for section in section_ranges(task.body))
-            data["sections"] = [name.removeprefix("## ") for name, count in headings.items()
-                                if count == 1 and not (name == "## Handoff" and handoff)]
-        return _emit(args, data, warnings=warnings)
-    text = f"{heading}\n\n{handoff or task.body}"
-    if knowledge["records"]:
-        lines = [f"- {entry['id']} ({entry['path']}): {entry['claim']}{'…' if entry['claim_truncated'] else ''}"
-                 for entry in knowledge["records"]]
-        text += "\n\nKnowledge\n" + "\n".join(lines)
-    return _emit(args, data, warnings=warnings, text=text)
+    if args.json and not args.full:
+        headings = Counter(section.heading for section in section_ranges(task.body))
+        data["sections"] = [name.removeprefix("## ") for name, count in headings.items()
+                            if count == 1 and not (name == "## Handoff" and handoff)]
+    return _emit_with_knowledge(args, root, data, f"{heading}\n\n{handoff or task.body}",
+                                task_id=task.id, repo_id=task.repo_id, context=f"{task.title}\n{handoff or ''}",
+                                warnings=warnings)
+
+
+def _emit_task_edit(args, root, edit, status, text):
+    from .markdown import parse_frontmatter, section_body
+    data = {"task_id": edit.task_id, "path": edit.path, "status": status}
+    if status != "doing":
+        return _emit(args, data, text=text)
+    fields, body = parse_frontmatter(edit.text)
+    try:
+        handoff = section_body(body, "Handoff")
+    except RepoctlError as error:
+        if error.code not in {"missing_section", "duplicate_section"}:
+            raise
+        handoff = ""
+    return _emit_with_knowledge(args, root, data, text, task_id=edit.task_id, repo_id=fields.get("repo_id") or "",
+                                context=f"{fields.get('title') or ''}\n{handoff}")
 
 
 def cmd_task_create(args: argparse.Namespace) -> int:
@@ -211,8 +237,7 @@ def cmd_task_create(args: argparse.Namespace) -> int:
                                    parent=args.parent, repo_ref=args.repo_ref, repo_id=args.repo_id,
                                    depends_on=args.depends_on, body=body, start=args.start)
         apply_task_edit(root, edit)
-    return _emit(args, {"task_id": edit.task_id, "path": edit.path,
-                        "status": "doing" if args.start else "todo"}, text=f"Created {edit.task_id}: {edit.path}")
+    return _emit_task_edit(args, root, edit, "doing" if args.start else "todo", f"Created {edit.task_id}: {edit.path}")
 
 
 def _read_authored_text(root: Path, file: str) -> str:
@@ -240,8 +265,7 @@ def cmd_task_transition(args: argparse.Namespace) -> int:
             edit = prepare(root, args.task_id, reason=reason)
         apply_task_edit(root, edit)
     status = {"start": "doing", "finish": "done", "cancel": "canceled", "block": "blocked"}[operation]
-    return _emit(args, {"task_id": edit.task_id, "path": edit.path, "status": status},
-                 text=f"{edit.task_id}: {status}")
+    return _emit_task_edit(args, root, edit, status, f"{edit.task_id}: {status}")
 
 
 def _board_text(source: str | None) -> str:

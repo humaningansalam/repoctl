@@ -400,3 +400,35 @@ def test_handler_return_dependencies_follow_assignments_and_terminate_cycles() -
     assert workflow.collect_route_value_flow(function) == {("load", "manager")}
     cycle = ast.parse("def handler():\n    first = second\n    second = first\n    return first\n").body[0]
     assert workflow.collect_route_value_flow(cycle) == set()
+
+
+def test_same_name_constructor_and_cross_file_symbols_use_the_same_selection(tmp_path) -> None:
+    from tools.repoctl.graph import query_graph
+
+    files = ["a.dart", "b.dart"]
+    symbols = [
+        ("app", "a.dart", "App"), ("ctor", "a.dart", "App.App"),
+        ("one", "a.dart", "One.render"), ("two", "a.dart", "Two.render"),
+        ("other", "b.dart", "Other.App"),
+    ]
+    snapshot = _snapshot(files, symbols)
+    snapshot.completeness["provider_coverage"] = {
+        capability: {"analyzed_paths": files, "status": "complete"} for capability in ("symbols", "calls")
+    }
+    for path in files:
+        _write(tmp_path, path, "// Source indexed by the provider.\n")
+    for selector, in_file, expected in (
+        ("App", "a.dart", {"App"}),
+        ("App.App", "", {"App.App"}),
+        ("App", "", {"App", "Other.App"}),
+        ("render", "a.dart", {"One.render", "Two.render"}),
+    ):
+        result = _query(tmp_path, snapshot, symbol=selector, in_file=in_file)
+        entries = result["implementations"] if len(expected) > 1 else result["stages"]["implementation"]
+        assert {entry["symbol"] for entry in entries} == expected
+        assert (result["status"] == "ambiguous") == (len(expected) > 1)
+        for flag in ("symbol", "callers_of", "callees_of", "impact_symbol"):
+            data, problems = query_graph(snapshot, **{flag: selector}, in_file=in_file)
+            assert {item["qualified_name"] for item in data["matches"]} == expected
+            assert (data["query_status"] == "ambiguous") == (len(expected) > 1)
+            assert [p.code for p in problems] == (["graph_query_ambiguous_symbol"] if len(expected) > 1 else [])

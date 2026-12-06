@@ -13,7 +13,7 @@ from .component_projection import (
     is_current_file_node,
 )
 from .graph_import_resolver import IMPORT_RESOLVER_LANGUAGES, ImportResolution, resolve_code_imports
-from .graph_model import GRAPH_QUERY_SELECTOR_SCHEMAS, GraphEdge, GraphNode, GraphQuerySelectorKind, GraphSnapshot, ProviderCoverage, anchor_id, canonical_graph_query_selector, digest_data, document_id, file_id, import_ref_id, knowledge_id, repository_id, symbol_id
+from .graph_model import GRAPH_QUERY_SELECTOR_SCHEMAS, GraphEdge, GraphNode, GraphQuerySelectorKind, GraphSnapshot, ProviderCoverage, anchor_id, canonical_graph_query_selector, digest_data, document_id, file_id, import_ref_id, knowledge_id, matching_symbols, repository_id, symbol_id
 from .graph_semantic_model import SemanticProviderResult
 from .graph_semantic_provider import build_semantic_providers
 from .graph_structured_relations import RpcResolutionOutcome, STRUCTURED_EDGE_KIND, StructuredRelationResult, build_structured_file_relations
@@ -869,12 +869,9 @@ def _symbol_matches(
     selector: str, *, in_file: str = "",
 ) -> list[dict[str, Any]]:
     matches: dict[str, dict[str, Any]] = {}
-    for node in snapshot.nodes:
-        if node.kind != "symbol" or (in_file and symbol_paths.get(node.id) != in_file):
-            continue
-        provider = node.facts.get("provider")
-        if not isinstance(provider, dict) or selector not in (provider.get("name"), provider.get("qualified_name")):
-            continue
+    candidates = ((node, symbol_paths.get(node.id, "")) for node in snapshot.nodes
+                  if not in_file or symbol_paths.get(node.id) == in_file)
+    for node in matching_symbols(selector, candidates):
         matches[node.id] = {
             **_node_summary(node),
             "provider": node.identity.get("provider"),
@@ -1389,6 +1386,7 @@ def query_graph(
         match_ids = {match["id"] for match in matches}
         result = query_payload(query=query, node_ids=match_ids, edges=_definition_edges(snapshot, match_ids), matches=matches)
         if len(matches) > 1:
+            result["query_status"] = "ambiguous"
             return None, result, [Problem("error", "graph_query_ambiguous_symbol", f"graph symbol query matched {len(matches)} symbols; pass --in-file or a qualified name")]
         return nodes[matches[0]["id"]], result, []
 

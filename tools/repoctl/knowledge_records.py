@@ -9,7 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 from .io import Problem, RepoctlError, atomic_write
-from .markdown import parse_frontmatter, section_body
+from .markdown import inline_plain_text, parse_frontmatter, plain_text_block, section_content, section_ranges
 from .repositories import (
     resolve_repo_selector_path,
     RepoSelectorStatus,
@@ -29,10 +29,59 @@ def _workspace_path(root: Path, value: str) -> Path:
     return path
 
 
-def _completed_task_claims(
+_DECISION_HEADINGS = {"knowledge", "decision", "decisions", "결정", "결정 사항", "결정사항"}
+_RESULT_HEADINGS = {
+    "result", "결과", "작업 결과", "완료 결과", "완료 요약",
+    "accepted findings", "confirmed fixes",
+}
+# A cheap candidate check avoids parsing entire historical work logs unless they
+# contain a possible ATX or Setext section. CommonMark still decides what is a heading.
+_HEADING_CANDIDATE = re.compile(
+    r"(?:\A|(?<=[\r\n])) {0,3}(?:##[ \t]+)?(?:"
+    + "|".join(re.escape(label) for label in sorted(_DECISION_HEADINGS | _RESULT_HEADINGS))
+    + r")(?=[ \t#\r\n<]|$)", re.IGNORECASE,
+)
+
+
+def _has_authored_content(claim: str) -> bool:
+    visible = re.sub(r"<!--.*?-->", "", claim, flags=re.DOTALL)
+    for line in visible.splitlines():
+        text = line.strip().lstrip("-* ").strip().casefold().rstrip(".")
+        if (re.search(r"\w", text) and not text.startswith(("[ ]", "todo:", "tbd:"))
+                and text not in {"todo", "tbd", "none", "n/a", "done", "pass", "없음", "미정", "완료"}):
+            return True
+    return False
+
+
+def _task_sections(body: str, status: str) -> dict[str, tuple[str, str, list[str]]]:
+    sections: dict[str, tuple[str, str, list[str]]] = {}
+    for section in section_ranges(body):
+        heading = section.heading.removeprefix("## ")
+        label = heading.casefold()
+        if label in _DECISION_HEADINGS:
+            kind = "task_decision"
+        elif status == "done" and label in _RESULT_HEADINGS:
+            kind = "task_result"
+        else:
+            continue
+        claim = section_content(body, section)
+        if not _has_authored_content(claim):
+            continue
+        if kind == "task_result":
+            # CLI completion summaries are entered as plain text. Recover
+            # literal punctuation when the entire section uses that encoding.
+            literal = inline_plain_text(claim)
+            if plain_text_block(literal) == claim:
+                claim = literal
+        _, _, values = sections.setdefault(label, (heading, kind, []))
+        if claim not in values:
+            values.append(claim)
+    return sections
+
+
+def _task_claims(
     root: Path, scopes: set[str] | None, record_ids: set[str] | None, problems: list[Problem],
 ) -> list[dict[str, Any]]:
-    """Read the author's Knowledge section directly from a completed Task."""
     claims: list[dict[str, Any]] = []
     for folder in (root / "docs/tasks", root / "docs/archive/tasks"):
         for path in sorted(folder.glob("*.md")):
@@ -44,35 +93,78 @@ def _completed_task_claims(
                 if not path.is_file():
                     continue
                 raw = path.read_bytes()
-                if b"Knowledge" not in raw:
+                text = raw.decode("utf-8")
+                if not _HEADING_CANDIDATE.search(text):
                     continue
-                fields, body = parse_frontmatter(raw.decode("utf-8"))
-                task_id, scope = str(fields.get("id") or ""), str(fields.get("repo_id") or "")
-                if fields.get("status") != "done" or not task_id or (scopes is not None and scope not in scopes):
+                fields, body = parse_frontmatter(text)
+                task_id = str(fields.get("id") or "")
+                scope = str(fields.get("repo_id") or "")
+                status = fields.get("status")
+                if not task_id or status not in {"todo", "doing", "blocked", "done"}:
                     continue
-                record_id = "K-task-" + hashlib.sha256(task_id.encode()).hexdigest()[:24]
-                if record_ids is not None and record_id not in record_ids:
-                    continue
-                claim = section_body(body, "Knowledge")
-                if not claim.strip():
+                if scopes is not None and scope not in scopes:
                     continue
                 digest = "sha256:" + hashlib.sha256(raw).hexdigest()
-                claims.append({
-                    "id": record_id, "repo_id": scope, "claim": claim, "task_id": task_id,
-                    "recorded_at": str(fields.get("completed_at") or fields.get("created") or ""),
-                    "source_refs": [{"path": relative, "content_sha256": digest}],
-                    "_content_sha256": digest, "_path": relative,
-                })
+                for label, (heading, kind, values) in _task_sections(body, status).items():
+                    key = task_id if label == "knowledge" else task_id + "\0" + label
+                    record_id = "K-task-" + hashlib.sha256(key.encode()).hexdigest()[:24]
+                    if record_ids is not None and record_id not in record_ids:
+                        continue
+                    claims.append({
+                        "id": record_id, "repo_id": scope, "claim": "\n\n".join(values), "kind": kind,
+                        "task_id": task_id, "task_title": str(fields.get("title") or ""),
+                        "source_section": heading,
+                        "recorded_at": str(fields.get("completed_at") or fields.get("created") or ""),
+                        "source_refs": [{"path": relative, "content_sha256": digest}],
+                        "_content_sha256": digest, "_path": relative,
+                    })
             except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
-                if isinstance(exc, RepoctlError) and exc.code == "missing_section":
-                    continue
                 problems.append(Problem("error", "knowledge_task_unreadable", str(exc), relative))
     return claims
 
 
+def _markdown_notes(
+    root: Path, scopes: set[str] | None, record_ids: set[str] | None, problems: list[Problem],
+) -> list[dict[str, Any]]:
+    notes = []
+    for path in sorted((root / RECORDS_DIR.parent).glob("*.md")):
+        if path.name.casefold() == "readme.md" or path.name.startswith("."):
+            continue
+        relative = path.relative_to(root).as_posix()
+        record_id = "K-note-" + hashlib.sha256(relative.encode()).hexdigest()[:24]
+        if record_ids is not None and record_id not in record_ids:
+            continue
+        try:
+            _workspace_path(root, relative)
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("Expected a regular Markdown note")
+            raw = path.read_bytes()
+            fields, body = parse_frontmatter(raw.decode("utf-8"))
+            scope = fields.get("repo_id", "")
+            if not isinstance(scope, str):
+                raise ValueError("repo_id must be a string")
+            if scopes is not None and scope not in scopes:
+                continue
+            if str(fields.get("status") or "").casefold() in {"draft", "archived", "superseded", "canceled"}:
+                continue
+            prose = "\n".join(line for line in body.splitlines() if not line.lstrip().startswith("#"))
+            if not _has_authored_content(prose):
+                continue
+            digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+            notes.append({
+                "id": record_id, "repo_id": scope, "kind": "note", "claim": body.strip(),
+                "recorded_at": str(fields.get("date") or ""),
+                "source_refs": [{"path": relative, "content_sha256": digest}],
+                "_content_sha256": digest, "_path": relative,
+            })
+        except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
+            problems.append(Problem("error", "knowledge_note_unreadable", str(exc), relative))
+    return notes
+
+
 def _read_records(
     root: Path, *, repo_id: str | None, record_ids: set[str] | None = None,
-    include_workspace: bool = False, include_tasks: bool = True,
+    include_workspace: bool = False, include_documents: bool = True,
 ) -> tuple[list[dict[str, Any]], list[Problem]]:
     records: list[dict[str, Any]] = []
     problems: list[Problem] = []
@@ -127,8 +219,10 @@ def _read_records(
             problems.append(
                 Problem("error", "knowledge_record_unreadable", str(exc), relative)
             )
-    if include_tasks and (record_ids is None or any(key.startswith("K-task-") for key in record_ids)):
-        claims = _completed_task_claims(root, scopes, record_ids, problems)
+    if include_documents:
+        claims = _markdown_notes(root, scopes, record_ids, problems)
+        if record_ids is None or any(key.startswith("K-task-") for key in record_ids):
+            claims.extend(_task_claims(root, scopes, record_ids, problems))
         if claims:
             by_id = {record["id"]: record for record in records}
             ambiguous: set[str] = set()
@@ -386,7 +480,7 @@ def query_knowledge_records(
             continue
         fields = [
             str(record.get(key) or "").casefold()
-            for key in ("id", "claim", "reason", "kind")
+            for key in ("id", "claim", "reason", "kind", "task_title")
         ]
         paths = [
             *record.get("applies_to", {}).get("paths", []),
@@ -445,23 +539,32 @@ def knowledge_for_task(
     active = [r for r in records if r["id"] not in superseded and r.get("task_id") != task_id]
     terms = set(re.findall(r"[\w./-]{2,}", context.casefold()))
 
-    def priority(record: dict[str, Any]) -> tuple[int, str, str]:
-        paths = record.get("applies_to", {}).get("paths", [])
-        claim_and_paths = " ".join([record["claim"], *paths]).casefold()
+    ranked = []
+    for record in active:
+        paths = [path.casefold() for path in record.get("applies_to", {}).get("paths", [])]
+        mentions_file = any(
+            term == path or term.endswith("/" + path) or term == PurePosixPath(path).name
+            for path in paths for term in terms
+        )
+        claim_and_paths = " ".join([record["claim"], record.get("task_title", ""), *paths]).casefold()
         common = terms.intersection(re.findall(r"[\w./-]{2,}", claim_and_paths))
+        if paths and not (mentions_file or common):
+            continue
         stamp = re.sub(r"\D", "", str(record.get("recorded_at") or ""))[:14]
-        return len(common), stamp, record["id"]
+        ranked.append(((mentions_file, len(common), stamp, record["id"]), record))
 
-    active.sort(key=priority, reverse=True)
+    ranked.sort(key=lambda item: item[0], reverse=True)
     selected = []
-    for record in active[:5]:
+    for _rank, record in ranked[:5]:
         public = _public_record(root, record, status="active", observe_sources=True)
         warnings.extend(_source_problems(public))
         claim = record["claim"]
         selected.append({"id": record["id"], "repo_id": record.get("repo_id", ""),
-                         "path": record["_path"], "claim": claim[:400], "claim_truncated": len(claim) > 400})
+                         "path": record["_path"], "kind": record.get("kind", ""),
+                         "source_section": record.get("source_section", ""), "recorded_at": record.get("recorded_at", ""),
+                         "claim": claim[:400], "claim_truncated": len(claim) > 400})
     return {"repo_id": repo_id, "available_count": len(active), "records": selected,
-            "truncated": len(active) > len(selected)}, warnings
+            "truncated": len(ranked) > len(selected)}, warnings
 
 
 def observe_graph_knowledge(root: Path, nodes: list[dict[str, Any]]) -> list[Problem]:
@@ -480,9 +583,8 @@ def observe_graph_knowledge(root: Path, nodes: list[dict[str, Any]]) -> list[Pro
 def knowledge_records_for_graph(
     root: Path, *, repo_id: str
 ) -> tuple[list[dict[str, Any]], list[Problem]]:
-    # A Task section has no declared file applicability; Graph consumes the
-    # standalone records whose changes it tracks in its materialization.
-    records, problems = _read_records(root, repo_id=repo_id, include_tasks=False)
+    # Only structured records declare Graph relationships to repository files.
+    records, problems = _read_records(root, repo_id=repo_id, include_documents=False)
     superseded = _superseded_ids(records)
     return [
         _public_record(root, record, status="active", observe_sources=False)

@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .graph_model import GraphNode, GraphSnapshot
+from .graph_model import GraphNode, GraphSnapshot, matching_symbols
 from .git import normalize_repo_path
 from .io import source_lines
 from .language_profiles import is_semantic_source_language, language_for_path
@@ -581,12 +581,9 @@ def query_graph_workflow(
                 links.append({"from": route_path, "to": info["path"], "relation": "candidate",
                               "evidence": "unresolved attribute call"})
     else:
-        matches = [
-            (symbol_id, info) for symbol_id, info in symbols.items()
-            if info["path"] and (info["name"] == symbol or info["name"].rsplit(".", 1)[-1] == symbol)
-            and (not in_file or info["path"] == in_file)
-            and info["path"] not in stale
-        ]
+        candidates = ((nodes[symbol_id], info["path"]) for symbol_id, info in symbols.items()
+                      if info["path"] and info["path"] not in stale and (not in_file or info["path"] == in_file))
+        matches = [(node.id, symbols[node.id]) for node in matching_symbols(symbol, candidates)]
         if len(matches) > 1:
             return {
                 "query": {"symbol": symbol, "in_file": in_file},

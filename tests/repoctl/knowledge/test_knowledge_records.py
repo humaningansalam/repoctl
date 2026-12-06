@@ -260,7 +260,8 @@ def test_finished_task_knowledge_is_queryable_and_recalled_without_a_second_writ
     assert not list((docs / "tasks").glob("*.md"))
     created = command("task", "create", "결제", "--repo-id", "sales", "--start", "--body-file", str(body))
     initial = command("knowledge", "query", "재시도", "--repo-id", "sales")
-    assert initial["matched_count"] == 0
+    assert initial["matched_count"] == 1
+    assert initial["results"][0]["record"]["claim"] == claim
     command("task", "finish", created["task_id"])
     assert not (docs / "knowledge/records").exists()
     queried = command("knowledge", "query", "재시도", "--repo-id", "sales")["results"]
@@ -342,3 +343,114 @@ def test_graph_checks_only_the_citations_of_returned_knowledge(tmp_path: Path) -
     assert [p.code for p in warnings] == ["knowledge_source_changed"]
     assert node["facts"]["record"]["source_statuses"][0]["status"] == "changed"
     assert "source_statuses" not in snapshot_facts["record"]
+
+
+def test_ordinary_work_accumulates_decisions_and_finish_summaries(tmp_path: Path, capsys) -> None:
+    from tools.repoctl.cli import main
+
+    def command(*args: str) -> dict:
+        assert main(["--workspace-root", str(tmp_path), *args, "--json"]) == 0
+        return json.loads(capsys.readouterr().out)["data"]
+
+    (tmp_path / "docs/tasks").mkdir(parents=True)
+    first = command("task", "create", "환불 재시도", "--start")
+    path = tmp_path / first["path"]
+    path.write_text(path.read_text() + "\n## 결정\n재시도 시 저장된 환불 결과를 반환한다.\n")
+    decision = command("knowledge", "query", "저장된")["results"][0]
+    assert decision["path"] == first["path"]
+    assert decision["record"]["source_section"] == "결정"
+    assert decision["record"]["kind"] == "task_decision"
+    assert command("task", "resume", first["task_id"])["knowledge"]["available_count"] == 0
+
+    summary = "결제 취소는 billing.py에서 처리한다.\n\n중복 환불은 생성하지 않는다."
+    summary_file = tmp_path / "summary.txt"
+    summary_file.write_text(summary)
+    command("task", "finish", first["task_id"], "--summary-file", str(summary_file))
+    result = command("knowledge", "query", "billing.py")["results"][0]["record"]
+    assert result["claim"] == summary
+    assert result["kind"] == "task_result" and result["source_section"] == "Result"
+    archive = tmp_path / "docs/archive/tasks/payment.md"
+    archive.parent.mkdir(parents=True)
+    path.rename(archive)
+    assert command("knowledge", "show", result["id"])["path"] == "docs/archive/tasks/payment.md"
+    second = command("task", "create", "환불 후속 작업", "--start")
+    recalled = command("task", "resume", second["task_id"])["knowledge"]["records"]
+    assert {item["id"] for item in recalled} == {decision["record"]["id"], result["id"]}
+    assert {item["kind"] for item in recalled} == {"task_decision", "task_result"}
+    assert not (tmp_path / "docs/knowledge/records").exists()
+    command("knowledge", "add", "--workspace", "--claim", "환불 거절 처리 변경", "--replaces", result["id"])
+    assert result["id"] not in {item["id"] for item in command("task", "resume", second["task_id"])["knowledge"]["records"]}
+
+
+def test_task_outcomes_skip_planning_stubs_and_deduplicate_repeated_sections(tmp_path: Path) -> None:
+    tasks = tmp_path / "docs/archive/tasks"
+    tasks.mkdir(parents=True)
+    outcome = "The unquoted value survives the parser round trip."
+    examples = {
+        "historical": ("done", ("## Result\n" + outcome + "\n\n") * 2),
+        "different": ("done", "## 결과\n첫 결과.\n## 결과\n두 번째 결과.\n"),
+        "draft": ("doing", "## Result\nOnly a draft\n"),
+        "goal": ("done", "## Outcome\nThe app shall accept a request.\n"),
+        "repaired": ("done", "## Verified Findings\nThe old build loses the request.\n"),
+        "canceled": ("canceled", "## Decisions\nWe chose HTTP\n"),
+        "planner": ("todo", "## Decision\n<!-- Explain -->\n- [ ] Choose A\nTODO: choose B\n"),
+        "stub": ("done", "## Result\nTBD\n"),
+        "empty": ("done", "## Handoff\nFinish later.\n## Execution Log\nTask finished.\n"),
+        "fenced": ("done", "~~~markdown\n## Result\nExample only\n~~~\n"),
+    }
+    for task_id, (status, body) in examples.items():
+        (tasks / (task_id + ".md")).write_text(f"---\nid: {task_id}\nstatus: {status}\n---\n\n{body}")
+    state = knowledge_status(tmp_path, repo_id=None)
+    assert not state["problems"] and state["record_count"] == 2
+    result, problems, _ = query_knowledge_records(tmp_path, repo_id=None, query="unquoted")
+    assert not problems and result["results"][0]["record"]["claim"] == outcome
+    result, _, _ = query_knowledge_records(tmp_path, repo_id=None, query="두 번째")
+    assert result["results"][0]["record"]["claim"] == "첫 결과.\n\n두 번째 결과."
+
+
+def test_task_free_markdown_notes_are_live_scoped_sources(tmp_path: Path) -> None:
+    from tools.repoctl.knowledge_records import knowledge_for_task
+
+    folder = tmp_path / "docs/knowledge"
+    folder.mkdir(parents=True)
+    (folder / "README.md").write_text("Folder instructions.")
+    (folder / "draft.md").write_text("---\nstatus: draft\n---\nUnsettled design.")
+    (folder / "empty.md").write_text("# Placeholder title\n<!-- to be written -->\n")
+    path = folder / "retry.md"
+    prefix = "---\nrepo_id: billing\n---\n# Retry\n\n"
+    path.write_text(prefix + "Reuse the request ID on retry.")
+
+    notes, problems = knowledge_for_task(tmp_path, task_id="new", repo_id="billing", context="retry")
+    assert not problems
+    assert [r["path"] for r in notes["records"]] == ["docs/knowledge/retry.md"]
+    key = notes["records"][0]["id"]
+    assert "Reuse the request ID" in notes["records"][0]["claim"]
+    other, _ = knowledge_for_task(tmp_path, task_id="other", repo_id="other", context="retry")
+    assert not other["records"]
+
+    path.write_text(prefix + "Reuse the transaction key on retry.")
+    updated, problems = show_knowledge_record(tmp_path, record_id=key, repo_id="billing")
+    assert not problems
+    assert "transaction key" in updated["record"]["claim"]
+    assert updated["record"]["source_statuses"][0]["status"] == "unchanged"
+    path.unlink()
+    assert knowledge_status(tmp_path, repo_id=None)["record_count"] == 0
+
+
+def test_file_knowledge_is_offered_for_the_file_or_subject(tmp_path: Path) -> None:
+    from tools.repoctl.knowledge_records import knowledge_for_task
+
+    specific, errors, _ = add_knowledge_record(tmp_path, repo_id="ui", claim="Coalesce pointer updates.",
+                                               applies_to=["src/canvas.ts"])
+    assert not errors
+    general, errors, _ = add_knowledge_record(tmp_path, repo_id="ui", claim="The application boots offline.")
+    assert not errors
+
+    def offered(context):
+        data, problems = knowledge_for_task(tmp_path, task_id="next", repo_id="ui", context=context)
+        assert not problems
+        return [item["id"] for item in data["records"]]
+
+    assert offered("Review billing") == [general["record"]["id"]]
+    for context in ("src/canvas.ts", "repos/ui/src/canvas.ts", "canvas.ts", "pointer"):
+        assert offered(context)[0] == specific["record"]["id"]

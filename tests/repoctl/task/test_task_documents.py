@@ -371,7 +371,6 @@ def test_v1_workspace_protects_tasks_and_omits_unfilled_forms(tmp_path: Path, ca
              for name in ("TEMPLATE.md", "PARENT_TEMPLATE.md")]
     marker = tmp_path / "docs/template-contract.json"
     marker.write_text(json.dumps({"schema": "agent-handoff-template.document-contract", "version": "1.0.0"}))
-    (tmp_path / "docs/repoctl.json").write_text(json.dumps({"task_lifecycle": "markdown"}))
     assert load_tasks(tmp_path) == []
     forms[1].write_text(task_text("authored-parent", body="## Handoff\nContinue here.\n"))
     argv = ["--workspace-root", str(tmp_path), "task"]
@@ -387,35 +386,7 @@ def test_v1_workspace_protects_tasks_and_omits_unfilled_forms(tmp_path: Path, ca
     assert {path.name: path.read_bytes() for path in forms[0].parent.glob("*.md")} == before
 
 
-def test_unversioned_legacy_task_requires_its_own_runtime_only_while_managed(tmp_path: Path) -> None:
-    from tests.repoctl.task_lifecycle_helpers import add_task, task_text
-
-    task_id = "T-20261206120000Z"
-    path = add_task(tmp_path, task_id + "--review.md", task_text(task_id))
-    original = path.read_bytes()
-    state = path.parent / ".repoctl-state" / f"{task_id}.json"
-    state.parent.mkdir()
-    state.write_text(json.dumps({"schema": "repoctl.task.state", "task_id": task_id, "initial": {}}))
-    edit = prepare_task_finish(tmp_path, task_id)
-    with pytest.raises(RepoctlError, match="docs/repoctl.json") as error:
-        apply_task_edit(tmp_path, edit)
-    assert error.value.path == state.relative_to(tmp_path).as_posix()
-    assert path.read_bytes() == original
-    state.unlink()
-
-    board = tmp_path / "docs/BOARD.md"
-    entry = "- " + path.relative_to(tmp_path).as_posix()
-    board.write_text(f"## Board\n\n{entry}\n")
-    with pytest.raises(RepoctlError) as error:
-        apply_task_edit(tmp_path, edit)
-    assert error.value.code == "legacy_task_lifecycle" and error.value.path == "docs/BOARD.md"
-    assert path.read_bytes() == original
-    board.write_text(f"## Board\n\n```text\n{entry}\n```\n")
-    apply_task_edit(tmp_path, edit)
-    assert resolve_task(tmp_path, task_id).status == "done"
-
-
-def test_converted_workspace_uses_markdown_and_preserves_old_records(tmp_path: Path) -> None:
+def test_task_edits_use_document_as_authority(tmp_path: Path) -> None:
     from tests.repoctl.task_lifecycle_helpers import add_task, task_text
 
     task_id = "T-20261206120000Z"
@@ -426,7 +397,6 @@ def test_converted_workspace_uses_markdown_and_preserves_old_records(tmp_path: P
     board = tmp_path / "docs/BOARD.md"
     board.write_text(f"## Board\n\n- {path.relative_to(tmp_path)}\n")
     original = {file: file.read_bytes() for file in (state, board)}
-    (tmp_path / "docs/repoctl.json").write_text(json.dumps({"task_lifecycle": "markdown"}))
 
     apply_task_edit(tmp_path, prepare_task_finish(tmp_path, task_id, summary="Reviewed the result."))
     assert resolve_task(tmp_path, task_id).status == "done"
@@ -577,7 +547,10 @@ def test_lifecycle_notes_preserve_plain_text_in_markdown(
         )
         for token in MarkdownIt("commonmark").parse(task.body) if token.type == "inline"
     ]
-    assert any(text.endswith(": " + message) for text in inline_text)
+    if operation == "finish":
+        assert message in inline_text
+    else:
+        assert any(text.endswith(": " + message) for text in inline_text)
     for character in ("\u0085", "\u2028", "\u2029"):
         if character in message:
             assert character in path.read_bytes().decode("utf-8")
@@ -627,7 +600,7 @@ def test_task_transition_preserves_private_file_mode(tmp_path: Path, capsys) -> 
 
 
 
-@pytest.mark.parametrize("section", ["Handoff", "Execution Log", None])
+@pytest.mark.parametrize("section", ["Handoff", "Result", None])
 @pytest.mark.parametrize("tail", [
     chr(96) * 3 + "text\nKeep this literal block.\n",
     "<pre>\nKeep this literal block.\n",
@@ -646,9 +619,9 @@ def test_lifecycle_note_is_a_document_paragraph_before_terminal_blocks(
     assert json.loads(capsys.readouterr().out)["ok"] is True
     updated = resolve_task(tmp_path, task_id).body
     assert updated.endswith(tail)
-    if section != "Execution Log":
+    if section != "Result":
         assert body in updated
-    assert main([*argv, "show", task_id, "--section", "Execution Log", "--json"]) == 0
+    assert main([*argv, "show", task_id, "--section", "Result", "--json"]) == 0
     log = json.loads(capsys.readouterr().out)["data"]["body"]
     assert "Recorded result." in MarkdownIt("commonmark").render(log)
     paragraphs = [
@@ -661,7 +634,7 @@ def test_lifecycle_note_is_a_document_paragraph_before_terminal_blocks(
     assert updated.count(chr(96) * 3) == body.count(chr(96) * 3)
     assert updated.count("<pre>") == body.count("<pre>")
     if section is None:
-        assert updated.startswith("## Execution Log\n\n")
+        assert updated.startswith("## Result\n\n")
         assert "## Content" not in updated
 
 

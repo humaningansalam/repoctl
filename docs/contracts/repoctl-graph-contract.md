@@ -9,6 +9,8 @@ The source Graph records files, declarations, symbols, and relationships found b
 - `graph query` reads the stored Graph using a file, import, symbol, caller, callee, or impact selector. It returns the matching nodes, edges, paths, and diagnostics. Impact traversal uses the requested depth.
 - `graph workflow` locates a route or symbol implementation and its observed relationships and tests. When a route matches several handlers, select a returned handler with `--symbol NAME --in-file PATH`. Python route discovery recognizes literal positional paths and the `path=` and `rule=` keyword forms. Verb-specific decorators identify the HTTP method for matching test requests. Other indexed source languages report incomplete route coverage.
 
+Within a selected file, an exact qualified or top-level name takes precedence over the short name of a nested declaration. For a Dart class `GameApp`, select `GameApp.GameApp` to look up its constructor. When distinct files match, select the file or use a unique qualified name.
+
 Use each command's `--help` for selectors. Select the repository explicitly when the workspace contains several.
 
 ## Text search

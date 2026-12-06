@@ -4,8 +4,6 @@ repoctl manages Markdown Tasks, searches project source and stores authored Know
 
 ## Run from Git
 
-This checkout uses the 2.x CLI. The last published 0.x runtime uses a different Task lifecycle with Handoff binding and completion receipts.
-
 Use Python 3.11 or newer. For Tasks, Board, Knowledge and text search, install the core runtime in this checkout:
 
 ```sh
@@ -51,8 +49,6 @@ Creation supplies metadata and a title. Add `--body-file <PATH>` to use an exist
 
 `task start` sets the status to `doing`. Use `task block <ID> --reason <text>` to record what would allow work to resume. While blocked, `task resume` returns that reason alongside the authored Handoff. Starting, finishing or canceling clears the current reason and keeps the historical note. Finishing or canceling records `done` or `canceled` at the same path, preserving relative links. Each command's `--help` lists its text and file inputs.
 
-If a workspace has switched to the 2.x Markdown lifecycle and still has old Board registrations or Task state files, set `"task_lifecycle": "markdown"` in `docs/repoctl.json`. Existing Tasks then use the same commands at their original paths. The old records remain available as history.
-
 `parent` and `depends_on` link related Tasks. Each Task has its own status. Repository, area and owner metadata can describe the work. `docs/BOARD.md` is an optional overview; `backlog` commands edit its deferred-work entries.
 
 ## Repositories and source navigation
@@ -71,7 +67,9 @@ Graph state lives under `.repoctl-state/`. Query results describe the sources an
 
 ## Knowledge
 
-When a Task produces a decision worth reusing, write it under one `## Knowledge` heading in that Task. Finish the Task normally. Its current text then appears in Knowledge under a stable ID linked to the Task file. Starting a later session with `task resume` shows up to five active notes for the Task's product and the workspace, ranked by overlap with the title and Handoff, then by recency. For a Task with no product ID, a single detected product is included when available.
+Finish a Task with `task finish <ID> --summary "..."` to make its verified outcome available to later work. An authored `## Result` or `## 결과` also supplies the outcome when you finish. Decisions recorded during work under `## Decisions`, `## 결정` or `## Knowledge` are searchable from the Task itself. `task create --start`, `task start` and `task resume` show up to five active notes for the Task's product and the workspace, ranked by overlap with the title and Handoff, then by recency. For a Task with no product ID, a single detected product is included when available.
+
+For work without a Task, save a decision and its supporting source path in a Markdown file under `docs/knowledge/`. It becomes searchable directly. An optional `repo_id` in its YAML frontmatter scopes a note to a product.
 
 Use `knowledge add --claim …` or `--claim-file …` to save a separate decision during work. It supports a reason, source citations, applicability paths, replacements and an author.
 
