@@ -8,7 +8,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from .io import RepoctlError, atomic_write
+from .io import RepoctlError, publish_text
 from .repository_git import observe_repo_git_state
 
 
@@ -349,7 +349,7 @@ def repo_check_problems(root: Path, layout: RepoLayout) -> list[dict[str, str]]:
 
 
 def adopt_repositories(root: Path, *, all_candidates: bool = False, path: str = "", repo_id: str = "") -> RepoLayout:
-    settings = load_workspace_settings(root)
+    original, settings = _read_workspace_settings(root)
     layout = _layout_from_settings(root, settings)
     if all_candidates and repo_id:
         raise RepoctlError("--id selects one repository; omit it with --all")
@@ -383,18 +383,27 @@ def adopt_repositories(root: Path, *, all_candidates: bool = False, path: str = 
         return layout
     new_settings = {**settings, "repositories": entries}
     validated = _layout_from_settings(root, new_settings)
-    atomic_write(root / "docs/repoctl.json", json.dumps(new_settings, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    publish_text(
+        root / "docs/repoctl.json", json.dumps(new_settings, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        original_text=original, changed_code="workspace_settings_changed", display_path="docs/repoctl.json",
+    )
     return validated
 
 
-def load_workspace_settings(root: Path) -> dict[str, Any]:
+def _read_workspace_settings(root: Path) -> tuple[str | None, dict[str, Any]]:
     path = root / "docs/repoctl.json"
-    if not path.exists():
-        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        source = path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return None, {}
+    try:
+        data = json.loads(source)
     except json.JSONDecodeError as exc:
         raise RepoctlError(f"invalid docs/repoctl.json: {exc.msg}", code="invalid_repoctl_settings", path="docs/repoctl.json") from exc
     if not isinstance(data, dict):
         raise RepoctlError("docs/repoctl.json must contain a JSON object", code="invalid_repoctl_settings", path="docs/repoctl.json")
-    return data
+    return source, data
+
+
+def load_workspace_settings(root: Path) -> dict[str, Any]:
+    return _read_workspace_settings(root)[1]

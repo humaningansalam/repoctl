@@ -48,7 +48,7 @@ Task statuses are `todo`, `doing`, `blocked`, `done` and `canceled`. Finishing a
 
 `backlog list` returns `items`; `add`, `show` and `remove` return `item`. Each item includes its ID, plain-text `title`, Markdown `raw` and source line range. Lists accept CommonMark `-`, `+` and `*` bullet markers. `--body-file` supplies authored Markdown; its whitespace is retained inside the list item. Addition returns the item at the new insertion position.
 
-Task and Backlog edits compare the original contents immediately before publishing. A detected change leaves the current document untouched and returns an error. Replacing an existing document preserves its file permissions.
+Task, Backlog and repository registration edits compare the original contents immediately before publishing. A detected change leaves the current document untouched and returns an error. Replacing an existing document preserves its file permissions.
 
 ## Knowledge results
 

@@ -128,6 +128,29 @@ def test_registered_repository_excludes_its_worktrees_but_not_clones(tmp_path: P
     assert {file.path for file in files} == {"app.py"}
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_adoption_preserves_settings_edited_during_discovery(tmp_path: Path, monkeypatch, existing: bool) -> None:
+    from tools.repoctl import repositories
+
+    init_repo(tmp_path / "repos/app")
+    settings = tmp_path / "docs/repoctl.json"
+    settings.parent.mkdir()
+    if existing:
+        settings.write_bytes(b'{"repositories":[]}\r\n')
+    edited = b'{"repositories":[],"project_note":"from editor"}\r\n'
+    discover = repositories._discover_git_roots
+
+    def edit_then_discover(root: Path) -> list[str]:
+        settings.write_bytes(edited)
+        return discover(root)
+
+    monkeypatch.setattr(repositories, "_discover_git_roots", edit_then_discover)
+    with pytest.raises(RepoctlError) as exc:
+        adopt_repositories(tmp_path, path="repos/app")
+    assert exc.value.code == ("workspace_settings_changed" if existing else "destination_exists")
+    assert settings.read_bytes() == edited
+
+
 def test_explicit_paths_do_not_require_a_repos_directory(tmp_path: Path) -> None:
     init_repo(tmp_path / "git/product")
     selected = adopt_repositories(
