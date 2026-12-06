@@ -81,6 +81,20 @@ def test_pin_direct_repository_and_retry(tmp_path: Path, relative: str, identity
     ]
 
 
+@pytest.mark.parametrize("explicit_settings", [False, True])
+def test_bulk_adoption_pins_the_direct_repository_as_main(tmp_path: Path, explicit_settings: bool) -> None:
+    init_repo(tmp_path / "repos")
+    if explicit_settings:
+        write_settings(tmp_path, {"repositories": []})
+        assert repo_layout(tmp_path).candidates[0].suggested_id == "main"
+    layout = adopt_repositories(tmp_path, all_candidates=True)
+    assert [target.to_dict() for target in layout.targets] == [
+        {"id": "main", "path": "repos", "identity_source": "pinned"}
+    ]
+    assert adopt_repositories(tmp_path, path="repos") == layout
+    assert adopt_repositories(tmp_path, all_candidates=True) == layout
+
+
 def test_registered_repository_excludes_its_worktrees_but_not_clones(tmp_path: Path) -> None:
     source = tmp_path / "repos/main"
     init_repo(source)
