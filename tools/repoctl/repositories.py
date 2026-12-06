@@ -239,12 +239,29 @@ def _default_repository_id(rel: str) -> str:
     return "main" if rel in {".", "repos"} else rel.rsplit("/", 1)[-1]
 
 
-def _candidates_for_discovered(root: Path, discovered: list[str]) -> tuple[RepoCandidate, ...]:
+def _repository_candidates(root: Path, discovered: list[str], targets: tuple[RepoTarget, ...]) -> tuple[RepoCandidate, ...]:
+    selected_paths = {target.display_path for target in targets}
+    unbound = [rel for rel in discovered if rel not in selected_paths]
+    if not unbound:
+        return ()
+    selected_git_dirs = {
+        common_dir
+        for target in targets
+        if (target.root_path / ".git").exists()
+        and (common_dir := _git_path(target.root_path, "--git-common-dir")) is not None
+    }
     candidates: list[RepoCandidate] = []
-    for rel in discovered:
+    candidate_git_dirs: dict[str, Path] = {}
+    for rel in unbound:
         path = root / rel
-        top = _git_path(path, "--show-toplevel")
-        candidates.append(RepoCandidate(rel, _default_repository_id(rel), top.as_posix() if top else ""))
+        common_dir = _git_path(path, "--git-common-dir")
+        if common_dir is not None:
+            # A linked worktree inside its own checkout is already represented by its parent.
+            parent_git_dir = candidate_git_dirs.get(Path(rel).parent.as_posix())
+            if common_dir in selected_git_dirs or common_dir == parent_git_dir:
+                continue
+            candidate_git_dirs[rel] = common_dir
+        candidates.append(RepoCandidate(rel, _default_repository_id(rel), path.resolve().as_posix()))
     return tuple(candidates)
 
 
@@ -252,29 +269,15 @@ def _layout_from_settings(root: Path, settings: dict[str, Any]) -> RepoLayout:
     configured = _configured_targets(root, settings)
     discovered = _discover_git_roots(root)
     if configured is not None:
-        configured_paths = {target.display_path for target in configured}
-        extras = [path for path in discovered if path not in configured_paths]
-        if extras and configured:
-            registered_common_dirs = {
-                common_dir
-                for target in configured
-                if (target.root_path / ".git").exists()
-                and (common_dir := _git_path(target.root_path, "--git-common-dir")) is not None
-            }
-            if registered_common_dirs:
-                extras = [
-                    path for path in extras
-                    if _git_path(root / path, "--git-common-dir") not in registered_common_dirs
-                ]
-        layout = RepoLayout("collection", configured, candidates=_candidates_for_discovered(root, extras))
+        placement, targets = "collection", configured
     elif "repos" in discovered or (not discovered and is_git_repo_root(root)):
         rel = "repos" if "repos" in discovered else "."
         target = _target(root, _default_repository_id(rel), rel, identity_source="reserved")
-        layout = RepoLayout("direct", (target,))
+        placement, targets = "direct", (target,)
     else:
-        candidates = _candidates_for_discovered(root, discovered)
-        layout = RepoLayout("collection" if candidates else "empty", (), candidates=candidates)
-    return layout
+        placement = "collection" if discovered else "empty"
+        targets = ()
+    return RepoLayout(placement, targets, _repository_candidates(root, discovered, targets))
 
 
 def repo_layout(root: Path) -> RepoLayout:

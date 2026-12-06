@@ -95,6 +95,31 @@ def test_bulk_adoption_pins_the_direct_repository_as_main(tmp_path: Path, explic
     assert adopt_repositories(tmp_path, all_candidates=True) == layout
 
 
+@pytest.mark.parametrize("explicit_settings", [False, True])
+def test_direct_checkout_discovers_independent_children_before_adoption(
+    tmp_path: Path, explicit_settings: bool,
+) -> None:
+    direct = tmp_path / "repos"
+    init_repo(direct)
+    (direct / "app.py").write_text("answer = 42\n")
+    commit_all(direct)
+    subprocess.run(["git", "worktree", "add", "--detach", str(direct / "feature"), "HEAD"],
+                   cwd=direct, check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(direct), str(direct / "library")], check=True)
+    if explicit_settings:
+        write_settings(tmp_path, {"repositories": []})
+
+    layout = repo_layout(tmp_path)
+    expected_candidates = ["repos", "repos/library"] if explicit_settings else ["repos/library"]
+    assert [candidate.display_path for candidate in layout.candidates] == expected_candidates
+    layout = adopt_repositories(tmp_path, all_candidates=True)
+    assert [(target.id, target.display_path) for target in layout.targets] == [
+        ("main", "repos"), ("library", "repos/library")
+    ]
+    assert not layout.candidates
+    assert adopt_repositories(tmp_path, all_candidates=True) == layout
+
+
 def test_registered_repository_excludes_its_worktrees_but_not_clones(tmp_path: Path) -> None:
     source = tmp_path / "repos/main"
     init_repo(source)
