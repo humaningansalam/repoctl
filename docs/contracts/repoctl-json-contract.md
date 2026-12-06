@@ -24,7 +24,7 @@ With `"debug_mode": true` in the workspace's `docs/repoctl.json`, commands that 
 
 ## Task results
 
-Task identity includes `id`, `title`, `status`, `path`, `repo_id` and `parent`. Task paths are relative to the workspace.
+Task identity includes `id`, `title`, `status`, `path`, `repo_id` and `parent`. Task paths are relative to the workspace. Use a workspace-relative document path such as `docs/tasks/review.md` to select a specific file. Other references can match an authored ID or a bare filename. If they select different documents, the command reports the matching paths so the caller can choose one.
 
 | Command | Result |
 | --- | --- |

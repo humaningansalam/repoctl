@@ -114,37 +114,41 @@ def resolve_task(root: Path, task_id: str) -> Task:
     folders = (root / "docs/tasks", root / "docs/archive/tasks")
     reference = raw.replace("\\", "/").removeprefix("./")
 
-    if reference.endswith(".md"):
-        if "/" in reference:
-            path = Path(reference)
-            path = path if path.is_absolute() else root / path
-            if path.parent not in folders:
-                raise RepoctlError("Task path is outside Task directories", code="invalid_task_path", path=reference)
+    if reference.endswith(".md") and "/" in reference:
+        requested_path = Path(reference)
+        path = requested_path if requested_path.is_absolute() else root / requested_path
+        if path.parent in folders:
             if not path.is_file() and not path.is_symlink():
                 raise RepoctlError(f"Task not found: {raw}", code="task_not_found")
             return load_task(path, root)
-        named = [folder / reference for folder in folders if (folder / reference).is_file() or (folder / reference).is_symlink()]
-        if len(named) > 1:
-            raise RepoctlError(f"Task reference is ambiguous: {raw}", code="duplicate_task_id")
-        if named:
-            return load_task(named[0], root)
-    matches: list[Path] = []
+        if requested_path.is_absolute() or ".." in requested_path.parts:
+            raise RepoctlError("Task path is outside Task directories", code="invalid_task_path", path=reference)
+
+    id_matches: set[Path] = set()
+    filename_matches: set[Path] = set()
     # Generated and human-authored filenames have equal standing. Inspect all
     # identities, then read the selected body; unrelated damage does not block it.
     for folder in folders:
         for path in sorted(folder.glob("*.md")):
+            if path.name == reference and (path.is_file() or path.is_symlink()):
+                filename_matches.add(path)
             try:
                 identities = _read_task_ids(path, root)
             except (RepoctlError, OSError, UnicodeError):
                 continue
             if raw in identities:
-                matches.append(path)
+                id_matches.add(path)
+    if len(id_matches) > 1:
+        raise RepoctlError(f"Task id is ambiguous: {raw}", code="duplicate_task_id")
+    matches = filename_matches | id_matches
     if not matches:
         raise RepoctlError(f"Task not found: {raw}", code="task_not_found")
     if len(matches) > 1:
-        raise RepoctlError(f"Task id is ambiguous: {raw}", code="duplicate_task_id")
-    task = load_task(matches[0], root)
-    if task.id != raw:
+        choices = ", ".join(sorted(path.relative_to(root).as_posix() for path in matches))
+        raise RepoctlError(f"Ambiguous Task reference {raw!r}; use a document path: {choices}", code="ambiguous_task_reference")
+    path = matches.pop()
+    task = load_task(path, root)
+    if path in id_matches and task.id != raw:
         raise RepoctlError("Task identity changed while it was being selected; retry", code="task_changed", path=task.rel_path)
     return task
 

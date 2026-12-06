@@ -75,6 +75,32 @@ def test_exact_id_lookup_does_not_depend_on_timestamp_filename_or_locator(tmp_pa
     assert task.path == path and task.status == "done"
 
 
+def test_bare_task_filename_conflicting_with_an_id_requires_a_document_path(tmp_path: Path, capsys) -> None:
+    from tools.repoctl.cli import main
+
+    active = tmp_path / "docs/tasks"
+    archived = tmp_path / "docs/archive/tasks"
+    for folder in (active, archived):
+        folder.mkdir(parents=True)
+    by_id = archived / "review.md"
+    by_name = active / "report.md"
+    for path, identity in ((by_id, "report.md"), (by_name, "team/보고.md")):
+        path.write_text(f'---\nid: "{identity}"\nstatus: doing\n---\nKeep the work here.\n')
+    before = {path: path.read_bytes() for path in (by_id, by_name)}
+    cmd = ["--workspace-root", str(tmp_path), "task", "finish"]
+
+    assert main([*cmd, "report.md", "--json"]) == 2
+    problem = json.loads(capsys.readouterr().out)["problems"][0]
+    assert problem["code"] == "ambiguous_task_reference"
+    assert all(path.relative_to(tmp_path).as_posix() in problem["message"] for path in before)
+    assert all(path.read_bytes() == content for path, content in before.items())
+
+    assert resolve_task(tmp_path, "team/보고.md").path == by_name
+    assert main([*cmd, "docs/archive/tasks/review.md", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["task_id"] == "report.md"
+    assert by_name.read_bytes() == before[by_name]
+
+
 def test_lifecycle_preparation_preserves_authored_body(tmp_path: Path) -> None:
     task_id, path = task_fixture(tmp_path, repo_id="main")
     fields, _ = parse_frontmatter(path.read_text())
