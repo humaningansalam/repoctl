@@ -114,15 +114,14 @@ def resolve_task(root: Path, task_id: str) -> Task:
     folders = (root / "docs/tasks", root / "docs/archive/tasks")
     reference = raw.replace("\\", "/").removeprefix("./")
 
-    if reference.endswith(".md") and "/" in reference:
+    is_document_path = reference.endswith(".md") and "/" in reference
+    if is_document_path:
         requested_path = Path(reference)
         path = requested_path if requested_path.is_absolute() else root / requested_path
         if path.parent in folders:
             if not path.is_file() and not path.is_symlink():
                 raise RepoctlError(f"Task not found: {raw}", code="task_not_found")
             return load_task(path, root)
-        if requested_path.is_absolute() or ".." in requested_path.parts:
-            raise RepoctlError("Task path is outside Task directories", code="invalid_task_path", path=reference)
 
     id_matches: set[Path] = set()
     filename_matches: set[Path] = set()
@@ -142,6 +141,8 @@ def resolve_task(root: Path, task_id: str) -> Task:
         raise RepoctlError(f"Task id is ambiguous: {raw}", code="duplicate_task_id")
     matches = filename_matches | id_matches
     if not matches:
+        if is_document_path:
+            raise RepoctlError("Task path is outside Task directories", code="invalid_task_path", path=reference)
         raise RepoctlError(f"Task not found: {raw}", code="task_not_found")
     if len(matches) > 1:
         choices = ", ".join(sorted(path.relative_to(root).as_posix() for path in matches))
