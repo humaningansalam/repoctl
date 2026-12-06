@@ -178,11 +178,15 @@ def prepare_task_create(
     title = title.strip()
     if not title or "\n" in title or "\r" in title:
         raise RepoctlError("Task title must be a non-empty line", code="invalid_title")
+    task_id = "T-" + datetime.now(UTC).strftime("%Y%m%d%H%M%SZ") + "-" + uuid4().hex[:8]
     if slug is None:
         slug = "-".join(re.findall(r"\w+", unicodedata.normalize("NFKC", title).casefold())).replace("_", "-").strip("-") or "task"
+        # Keep the full title in the document. Only the generated filename needs
+        # to fit the 255-byte component limit, including its identity and suffix.
+        slug_bytes = 255 - len(f"{task_id}--.md")
+        slug = slug.encode("utf-8")[:slug_bytes].decode("utf-8", errors="ignore").rstrip("-")
     if not slug or slug in {".", ".."} or any(character in slug for character in "/\\\x00\r\n"):
         raise RepoctlError("Task slug must be a filename component", code="invalid_slug")
-    task_id = "T-" + datetime.now(UTC).strftime("%Y%m%d%H%M%SZ") + "-" + uuid4().hex[:8]
     fields: dict[str, Any] = {
         "id": task_id, "title": title, "status": "doing" if start else "todo", "created": utc_stamp(),
     }
