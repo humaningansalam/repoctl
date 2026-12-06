@@ -125,7 +125,6 @@ def test_registered_repository_excludes_its_worktrees_but_not_clones(tmp_path: P
     init_repo(source)
     (source / "app.py").write_text("answer = 42\n")
     commit_all(source)
-    adopt_repositories(tmp_path, path="repos/main", repo_id="main")
     worktree = tmp_path / "repos/feature"
     clone = tmp_path / "repos/clone"
     subprocess.run(
@@ -141,6 +140,8 @@ def test_registered_repository_excludes_its_worktrees_but_not_clones(tmp_path: P
     (worktree / "worktree_only.py").write_text("feature = True\n")
     (clone / "clone_only.py").write_text("independent = True\n")
 
+    assert [r.display_path for r in repo_layout(tmp_path).candidates] == ["repos/clone", "repos/main"]
+    adopt_repositories(tmp_path, path="repos/main", repo_id="main")
     layout = repo_layout(tmp_path)
 
     assert [(target.id, target.display_path) for target in layout.targets] == [
@@ -174,6 +175,23 @@ def test_adoption_preserves_settings_edited_during_discovery(tmp_path: Path, mon
         adopt_repositories(tmp_path, path="repos/app")
     assert exc.value.code == ("workspace_settings_changed" if existing else "destination_exists")
     assert settings.read_bytes() == edited
+
+
+def test_linked_checkouts_remain_selectable_when_the_primary_is_outside_the_workspace(tmp_path: Path) -> None:
+    primary = tmp_path / "source"
+    workspace = tmp_path / "workspace"
+    init_repo(primary)
+    (primary / "app.py").write_text("answer = 42\n")
+    commit_all(primary)
+    (workspace / "repos").mkdir(parents=True)
+    expected = []
+    for name in ("first", "second"):
+        rel = f"repos/{name}"
+        subprocess.run(["git", "worktree", "add", "--detach", str(workspace / rel), "HEAD"],
+                       cwd=primary, check=True, capture_output=True)
+        expected.append(rel)
+        assert [candidate.display_path for candidate in repo_layout(workspace).candidates] == expected
+    assert not adopt_repositories(workspace, path="repos/second", repo_id="product").candidates
 
 
 def test_explicit_paths_do_not_require_a_repos_directory(tmp_path: Path) -> None:

@@ -250,19 +250,21 @@ def _repository_candidates(root: Path, discovered: list[str], targets: tuple[Rep
         if (target.root_path / ".git").exists()
         and (common_dir := _git_path(target.root_path, "--git-common-dir")) is not None
     }
-    candidates: list[RepoCandidate] = []
-    candidate_git_dirs: dict[str, Path] = {}
+    checkouts: list[tuple[str, Path | None, bool]] = []
     for rel in unbound:
         path = root / rel
         common_dir = _git_path(path, "--git-common-dir")
-        if common_dir is not None:
-            # A linked worktree inside its own checkout is already represented by its parent.
-            parent_git_dir = candidate_git_dirs.get(Path(rel).parent.as_posix())
-            if common_dir in selected_git_dirs or common_dir == parent_git_dir:
-                continue
-            candidate_git_dirs[rel] = common_dir
-        candidates.append(RepoCandidate(rel, _default_repository_id(rel), path.resolve().as_posix()))
-    return tuple(candidates)
+        if common_dir not in selected_git_dirs:
+            # Linked worktrees have their own git directory inside the shared one.
+            primary = common_dir is not None and _git_path(path, "--git-dir") == common_dir
+            checkouts.append((rel, common_dir, primary))
+
+    primary_dirs = {common_dir for _, common_dir, primary in checkouts if primary}
+    return tuple(
+        RepoCandidate(rel, _default_repository_id(rel), (root / rel).resolve().as_posix())
+        for rel, common_dir, primary in checkouts
+        if primary or common_dir not in primary_dirs
+    )
 
 
 def _layout_from_settings(root: Path, settings: dict[str, Any]) -> RepoLayout:
