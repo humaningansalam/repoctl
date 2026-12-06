@@ -89,7 +89,7 @@ def record_command(root: Path, payload: dict, *, exit_code: int, duration_ms: in
     repo_id = (data.get("repository") or {}).get("id") or task.get("repo_id") or data.get("repo_id") or ""
     target = {"repo_id": repo_id} if len(repo_id) <= 64 and REPO_ID_RE.fullmatch(repo_id) else {}
     task_id = task.get("id") or data.get("task_id", "")
-    if re.fullmatch(r"T-[0-9]{14}Z", task_id):
+    if re.fullmatch(r"T-[0-9]{14}Z(?:-[0-9a-f]{8})?", task_id):
         target["task_id"] = task_id
     started = datetime.now(UTC) - timedelta(milliseconds=duration_ms)
     event = {

@@ -188,7 +188,7 @@ def write_temporary_text(path: Path, text: str, *, suffix: str = ".tmp") -> Path
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     while True:
-        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}{suffix}")
+        temporary = path.with_name(f".{uuid.uuid4().hex}{suffix}")
         try:
             handle = temporary.open("x", encoding="utf-8", newline="")
         except FileExistsError:

@@ -44,6 +44,23 @@ def test_create_preserves_authored_body_and_prepares_sparse_fields(tmp_path: Pat
     assert resolve_task(tmp_path, result.task_id).title == "새로운 설계 검토"
 
 
+def test_long_unicode_title_survives_creation_and_completion(tmp_path: Path, capsys) -> None:
+    from tools.repoctl.cli import main
+
+    title = "작업 재개 시 저장된 결과 확인 " * 8
+    title = title.strip()
+    command = ["--workspace-root", str(tmp_path), "task"]
+    assert main([*command, "create", title, "--json"]) == 0
+    created = json.loads(capsys.readouterr().out)["data"]
+    path = tmp_path / created["path"]
+    slug = path.stem.removeprefix(f"{created['task_id']}--")
+    assert slug and title.replace(" ", "-").startswith(slug)
+    assert len(path.name.encode("utf-8")) <= 255
+    assert main([*command, "finish", created["task_id"], "--json"]) == 0
+    task = load_tasks(tmp_path)[0]
+    assert (task.path, task.title, task.body, task.status) == (path, title, f"\n# {title}\n", "done")
+
+
 def test_create_ids_do_not_require_clock_wait(tmp_path: Path) -> None:
     first = prepare_task_create(title="A")
     second = prepare_task_create(title="A")
