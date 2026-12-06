@@ -221,8 +221,10 @@ def test_java_kotlin_only_explicit_exact_type_import_creates_proven_source_depen
     target=RepoTarget(id='main',root_path=tmp_path,display_path='repos',identity_source=RepositoryIdentitySource.RESERVED)
     parts={f'src/Model.{extension}':callee_source,f'tests/TestModel.{extension}':import_source}
     entries=[]
-    for name,content in parts.items():
-        file=tmp_path/name;file.parent.mkdir(parents=True,exist_ok=True);file.write_text(content,encoding='utf-8')
+    for name, content in parts.items():
+        source_path = tmp_path / name
+        source_path.parent.mkdir(parents=True, exist_ok=True)
+        source_path.write_text(content, encoding="utf-8")
         entries.append(CodeIndexEntry(name, 'repos/' + name, 'java', 'source', [], [], []))
     result=build_tree_sitter_semantics(target=target,entries=entries)
     assert result.symbol_failed_paths == (),result.failures
@@ -246,8 +248,10 @@ def test_java_ambiguous_or_non_type_import_is_never_confirmed(tmp_path: Path,imp
         'tests/TestModel.java':f'package test;\n{import_expr}\nclass TestModel {{}}\n',
     }
     entries=[]
-    for name,content in parts.items():
-        file=tmp_path/name;file.parent.mkdir(parents=True,exist_ok=True);file.write_text(content,encoding='utf-8')
+    for name, content in parts.items():
+        source_path = tmp_path / name
+        source_path.parent.mkdir(parents=True, exist_ok=True)
+        source_path.write_text(content, encoding="utf-8")
         entries.append(CodeIndexEntry(name, 'repos/' + name, 'java', 'source', [], [], []))
     result=build_tree_sitter_semantics(target=target,entries=entries)
     assert result.tool['module_file_relations']==[]
@@ -262,11 +266,13 @@ def test_native_exact_java_import_materializes_test_to_production_relation(tmp_p
     write_workspace(tmp_path)
     repo = tmp_path / 'repos'
     init_repo(repo)
-    for name,content in {
+    for name, content in {
         'src/Model.java':'package com.example;\npublic class Model {}\n',
         'tests/TestModel.java':'package com.other;\nimport com.example.Model;\nclass TestModel { Model model; }\n',
     }.items():
-        file=repo/name;file.parent.mkdir(parents=True,exist_ok=True);file.write_text(content,encoding='utf-8')
+        source_path = repo / name
+        source_path.parent.mkdir(parents=True, exist_ok=True)
+        source_path.write_text(content, encoding="utf-8")
     monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
     assert main(['graph','build','--repo-id','main','--full','--json'])==0
     snapshot=json.loads(capsys.readouterr().out)['data']['snapshot']
@@ -287,12 +293,14 @@ def test_go_same_package_graph_workflow_has_resolved_caller_and_tests(tmp_path,m
     write_workspace(tmp_path)
     repo = tmp_path / 'repos'
     init_repo(repo)
-    for name,content in {
+    for name, content in {
         'src/handler.go':'package queue\nfunc Run() {}\n',
         'src/main.go':'package queue\nfunc Dispatch() { Run() }\n',
         'src/handler_test.go':'package queue\nimport "testing"\nfunc TestRun(t *testing.T) { Run() }\n',
     }.items():
-        path=repo/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(content,encoding='utf-8')
+        source_path = repo / name
+        source_path.parent.mkdir(parents=True, exist_ok=True)
+        source_path.write_text(content, encoding="utf-8")
     monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
     assert main(['graph','build','--repo-id','main','--full','--json'])==0
     snapshot=json.loads(capsys.readouterr().out)['data']['snapshot']
@@ -323,9 +331,11 @@ def test_verified_rust_mod_direct_call_across_files_is_typed(tmp_path: Path) -> 
         'src/clock.rs':'pub fn tick(){}\n',
     }
     entries=[]
-    for path,text in sources.items():
-        file=root/path;file.parent.mkdir(parents=True,exist_ok=True);file.write_text(text)
-        entries.append(CodeIndexEntry(path, 'repos/' + path, 'rust', 'source', [], [], []))
+    for relative_path, source_text in sources.items():
+        source_path = root / relative_path
+        source_path.parent.mkdir(parents=True, exist_ok=True)
+        source_path.write_text(source_text)
+        entries.append(CodeIndexEntry(relative_path, 'repos/' + relative_path, 'rust', 'source', [], [], []))
     result=build_tree_sitter_semantics(target=target,entries=entries)
     sym={item.provider_symbol_id:item for item in result.symbols}
     calls=[item for item in result.calls if item.scope=='cross_file_import']
@@ -339,12 +349,14 @@ def test_rust_mod_scoped_call_to_private_fn_stays_unconfirmed(tmp_path: Path) ->
     root=tmp_path
     target=RepoTarget(id='main',root_path=root,display_path='repos',identity_source=RepositoryIdentitySource.RESERVED)
     entries=[]
-    for path,text in {
+    for relative_path, source_text in {
         'src/main.rs':'mod clock;\nfn main(){ clock::tick(); }\n',
         'src/clock.rs':'fn tick(){}\n',
     }.items():
-        file=root/path;file.parent.mkdir(parents=True,exist_ok=True);file.write_text(text)
-        entries.append(CodeIndexEntry(path, 'repos/' + path, 'rust', 'source', [], [], []))
+        source_path = root / relative_path
+        source_path.parent.mkdir(parents=True, exist_ok=True)
+        source_path.write_text(source_text)
+        entries.append(CodeIndexEntry(relative_path, 'repos/' + relative_path, 'rust', 'source', [], [], []))
     result=build_tree_sitter_semantics(target=target,entries=entries)
     assert not result.calls
 
@@ -357,11 +369,13 @@ def test_rust_scoped_module_call_graph_end_to_end(tmp_path,monkeypatch,capsys) -
     write_workspace(tmp_path)
     repo = tmp_path / 'repos'
     init_repo(repo)
-    for path,text in {
+    for relative_path, source_text in {
         'src/main.rs':'mod clock;\nfn main(){ clock::tick(); }\n',
         'src/clock.rs':'pub fn tick(){}\n',
     }.items():
-        f=repo/path;f.parent.mkdir(parents=True,exist_ok=True);f.write_text(text)
+        source_path = repo / relative_path
+        source_path.parent.mkdir(parents=True, exist_ok=True)
+        source_path.write_text(source_text)
     monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
     assert main(['graph','build','--repo-id','main','--full','--json'])==0
     snapshot=json.loads(capsys.readouterr().out)['data']['snapshot']

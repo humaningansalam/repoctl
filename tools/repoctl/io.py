@@ -127,12 +127,12 @@ def atomic_write(path: Path, text: str) -> None:
     path = Path(path)
     _reject_symlinked_parent_chain(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = write_temporary_text(path, text)
+    temporary_path = write_temporary_text(path, text)
     try:
-        os.replace(tmp, path)
+        os.replace(temporary_path, path)
     except Exception:
-        if tmp.exists() and not tmp.is_symlink():
-            tmp.unlink()
+        if temporary_path.exists() and not temporary_path.is_symlink():
+            temporary_path.unlink()
         raise
 
 

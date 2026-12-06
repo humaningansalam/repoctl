@@ -12,11 +12,11 @@ from .component_projection import (
     component_projection,
     is_current_file_node,
 )
-from .graph_import_resolver import IMPORT_RESOLVER_LANGUAGES, resolve_code_imports
+from .graph_import_resolver import IMPORT_RESOLVER_LANGUAGES, ImportResolution, resolve_code_imports
 from .graph_model import GRAPH_QUERY_SELECTOR_SCHEMAS, GraphEdge, GraphNode, GraphQuerySelectorKind, GraphSnapshot, ProviderCoverage, anchor_id, canonical_graph_query_selector, digest_data, document_id, file_id, import_ref_id, knowledge_id, repository_id, symbol_id
 from .graph_semantic_model import SemanticProviderResult
 from .graph_semantic_provider import build_semantic_providers
-from .graph_structured_relations import RpcResolutionOutcome, STRUCTURED_EDGE_KIND, build_structured_file_relations
+from .graph_structured_relations import RpcResolutionOutcome, STRUCTURED_EDGE_KIND, StructuredRelationResult, build_structured_file_relations
 from .language_profiles import is_semantic_source_language, language_for_path
 from .knowledge_records import knowledge_records_for_graph
 from .io import Problem
@@ -213,6 +213,452 @@ def _import_declarations(entry: CodeIndexEntry) -> list[dict[str, Any]]:
     ]
 
 
+class _GraphAssembly:
+    def __init__(self, target: RepoTarget) -> None:
+        self.repo_id = target.id
+        self.nodes: dict[str, GraphNode] = {
+            repository_id(self.repo_id): GraphNode(
+                id=repository_id(self.repo_id), kind="repository", identity=target.to_dict()
+            )
+        }
+        self.edges: dict[tuple[str, str, str, str, str], GraphEdge] = {}
+
+    def add_edge(self, edge: GraphEdge) -> None:
+        self.edges[(edge.kind, edge.from_id, edge.to_id, edge.assertion, edge.source)] = edge
+
+    def add_imports(
+        self, entry: CodeIndexEntry, *, provider: str,
+        locations: dict[str, list[dict[str, object]]] | None = None,
+    ) -> None:
+        for declaration in _import_declarations(entry):
+            raw_import = str(declaration["raw_import"])
+            import_node_id = import_ref_id(
+                self.repo_id,
+                entry.path,
+                entry.language,
+                raw_import,
+                form=str(declaration["form"]),
+                level=int(declaration["level"]),
+                module=str(declaration["module"]),
+                imported_name=str(declaration["imported_name"]),
+            )
+            self.nodes.setdefault(
+                import_node_id,
+                GraphNode(
+                    id=import_node_id,
+                    kind="import_ref",
+                    identity={
+                        "repo_id": self.repo_id,
+                        "importer_path": entry.path,
+                        "language": entry.language,
+                        "raw_import": raw_import,
+                        "form": declaration["form"],
+                        "module": declaration["module"],
+                        "imported_name": declaration["imported_name"],
+                        "level": declaration["level"],
+                    },
+                ),
+            )
+            self.add_edge(GraphEdge("DECLARES_IMPORT", file_id(self.repo_id, entry.path), import_node_id, "observed", provider, {"locations": (locations or {}).get(raw_import, [])}))
+
+
+def _add_file_nodes(
+    entries: list[CodeIndexEntry], *, target: RepoTarget,
+    component_manifest_registry: ComponentManifestRegistry, assembly: _GraphAssembly,
+) -> None:
+    for entry in entries:
+        file_node = _materialize_component_manifest(
+            _file_node(assembly.repo_id, entry),
+            repository_root=target.root_path,
+            registry=component_manifest_registry,
+        )
+        assembly.nodes[file_node.id] = file_node
+        assembly.add_edge(GraphEdge("CONTAINS", repository_id(assembly.repo_id), file_node.id, "observed", "code_index"))
+
+        if entry.language not in {"javascript", "typescript"}:
+            assembly.add_imports(entry, provider="code_index")
+
+
+def _add_knowledge_nodes(
+    root: Path, *, target: RepoTarget, entries: list[CodeIndexEntry],
+    assembly: _GraphAssembly, problems: list[Problem],
+) -> tuple[list[dict[str, Any]], list[Problem]]:
+    knowledge_records, knowledge_problems = knowledge_records_for_graph(root, repo_id=assembly.repo_id)
+    problems.extend(
+        Problem("warning", "graph_knowledge_unavailable", problem.message, problem.path, problem.code)
+        for problem in knowledge_problems
+    )
+    current_paths = {entry.path for entry in entries}
+    for record in knowledge_records:
+        record_id = str(record.get("id") or "")
+        if not record_id:
+            continue
+        record_status = str(record.get("status") or "")
+        record_node_id = knowledge_id(record_id)
+        assembly.nodes[record_node_id] = GraphNode(
+            id=record_node_id,
+            kind="knowledge",
+            identity={"record_id": record_id, "repo_id": assembly.repo_id},
+            facts={"record": record},
+        )
+        applies_to = record.get("applies_to", {})
+        for raw_path in applies_to.get("paths", []):
+            if record_status != "active":
+                continue
+            resolution = resolve_repo_selector_path(
+                raw_path,
+                repository_path=target.display_path,
+                known_paths=current_paths,
+            )
+            if resolution.status == RepoSelectorStatus.RESOLVED:
+                assembly.add_edge(GraphEdge(
+                    "KNOWLEDGE_APPLIES_TO", record_node_id,
+                    file_id(assembly.repo_id, resolution.path), "declared", "knowledge_record",
+                ))
+            else:
+                problems.append(Problem(
+                    "warning", "graph_knowledge_path_unresolved",
+                    f"Knowledge applicability path is {resolution.status.value}",
+                    raw_path,
+                ))
+        graph_source_refs = record.get("source_refs", [])
+        for ref in graph_source_refs:
+            if not isinstance(ref, dict):
+                continue
+            path = str(ref.get("path") or "")
+            if not path:
+                continue
+            source_node_id = document_id(path)
+            assembly.nodes.setdefault(
+                source_node_id,
+                GraphNode(
+                    id=source_node_id,
+                    kind="document",
+                    identity={"path": path},
+                    facts={"source_ref": ref},
+                ),
+            )
+            assembly.add_edge(
+                GraphEdge(
+                    "KNOWLEDGE_SOURCED_FROM",
+                    record_node_id,
+                    source_node_id,
+                    "recorded",
+                    "knowledge_record",
+                    {"content_sha256": ref.get("content_sha256")},
+                )
+            )
+    return knowledge_records, knowledge_problems
+
+
+def _analyze_semantic_sources(
+    root: Path, *, target: RepoTarget, entries: list[CodeIndexEntry],
+    cached_semantic_results: list[SemanticProviderResult] | None, assembly: _GraphAssembly,
+) -> tuple[list[CodeIndexEntry], list[ImportResolution], dict[str, Any], list[SemanticProviderResult]]:
+    provider_entries = semantic_provider_entries(entries)
+    provider_import_resolutions, _provider_import_meta = resolve_code_imports(provider_entries, repo=target.root_path)
+    semantic_results = build_semantic_providers(
+        root,
+        target=target,
+        entries=provider_entries,
+        import_resolutions=provider_import_resolutions,
+        cached_results=cached_semantic_results,
+    )
+    typescript = next((result for result in semantic_results if result.provider == "typescript_compiler"), SemanticProviderResult(provider="typescript_compiler", languages=("javascript", "typescript")))
+    import_locations: dict[str, dict[str, list[dict[str, object]]]] = {}
+    for declaration in typescript.imports:
+        import_locations.setdefault(declaration.path, {}).setdefault(declaration.module, []).append(declaration.anchor.to_dict())
+    analyzed_imports = set(typescript.import_analyzed_paths)
+    entries = [
+        replace(
+            entry, imports=sorted(import_locations.get(entry.path, {})),
+            parse_status="ok" if entry.path in analyzed_imports else "skipped",
+            parse_error="" if entry.path in analyzed_imports else "TypeScript import analysis unavailable",
+        )
+        if entry.language in {"javascript", "typescript"} and entry.classification != "excluded"
+        else entry
+        for entry in entries
+    ]
+    for entry in entries:
+        if entry.language not in {"javascript", "typescript"} or entry.classification == "excluded":
+            continue
+        node = assembly.nodes[file_id(assembly.repo_id, entry.path)]
+        assembly.nodes[node.id] = replace(node, facts={**node.facts, "index": _index_facts(entry)})
+        if entry.path in analyzed_imports:
+            assembly.add_imports(entry, provider=typescript.provider, locations=import_locations.get(entry.path))
+    final_import_resolutions, final_import_meta = resolve_code_imports(semantic_provider_entries(entries), repo=target.root_path)
+    return entries, final_import_resolutions, final_import_meta, semantic_results
+
+
+def _add_structured_relations(
+    *, target: RepoTarget, entries: list[CodeIndexEntry],
+    semantic_results: list[SemanticProviderResult], assembly: _GraphAssembly,
+    problems: list[Problem],
+) -> StructuredRelationResult:
+    dart_semantics = next((result for result in semantic_results if result.provider == "dart_analyzer"), None)
+    structured_result = build_structured_file_relations(
+        target.root_path,
+        entries,
+        dart_rpc_invocations=dart_semantics.rpc_invocations if dart_semantics is not None else (),
+        dart_rpc_analyzed_paths=dart_semantics.rpc_analyzed_paths if dart_semantics is not None else (),
+        dart_rpc_failed_paths=dart_semantics.rpc_failed_paths if dart_semantics is not None else (),
+    )
+    problems.extend(structured_result.problems)
+    for relation in structured_result.relations:
+        from_node_id = file_id(assembly.repo_id, relation.from_path)
+        to_node_id = file_id(assembly.repo_id, relation.to_path)
+        if from_node_id not in assembly.nodes or to_node_id not in assembly.nodes:
+            continue
+        evidence = [item.to_dict() for item in relation.evidence]
+        assembly.add_edge(
+            GraphEdge(
+                STRUCTURED_EDGE_KIND,
+                from_node_id,
+                to_node_id,
+                "resolved",
+                "structured_file_relations",
+                {
+                    "evidence_type": "structured_file_relation",
+                    "confidence": "medium" if any(item.get("confidence") == "medium" for item in evidence) else "high",
+                    "relations": evidence,
+                },
+            )
+        )
+
+    rpc_facts_by_path: dict[str, list[dict[str, object]]] = {}
+    for fact in dart_semantics.rpc_invocations if dart_semantics is not None else ():
+        rpc_facts_by_path.setdefault(fact.path, []).append(fact.to_dict())
+    rpc_resolutions_by_path: dict[str, list[dict[str, object]]] = {}
+    for resolution in structured_result.rpc_resolutions:
+        rpc_resolutions_by_path.setdefault(resolution.path, []).append(resolution.to_dict())
+    for path in sorted(set(rpc_facts_by_path) | set(rpc_resolutions_by_path)):
+        node_id = file_id(assembly.repo_id, path)
+        node = assembly.nodes.get(node_id)
+        if node is None:
+            continue
+        resolutions = sorted(rpc_resolutions_by_path.get(path, []), key=lambda item: str(item.get("fact_id") or ""))
+        outcome_counts = {
+            outcome: sum(1 for resolution in resolutions if resolution.get("outcome") == outcome)
+            for outcome in ("linked", "unresolved", "ambiguous", "incomplete")
+        }
+        assembly.nodes[node_id] = GraphNode(
+            id=node.id,
+            kind=node.kind,
+            identity=node.identity,
+            facts={
+                **node.facts,
+                "rpc": {
+                    "source_facts": sorted(rpc_facts_by_path.get(path, []), key=lambda item: str(item.get("fact_id") or "")),
+                    "resolutions": resolutions,
+                    "outcome_counts": outcome_counts,
+                },
+            },
+        )
+    return structured_result
+
+
+def _add_symbol_and_call_nodes(
+    *, import_resolutions: list[ImportResolution], semantic_results: list[SemanticProviderResult],
+    assembly: _GraphAssembly,
+) -> None:
+    precise_symbols = sorted(
+        (symbol for result in semantic_results for symbol in result.symbols),
+        key=lambda item: (item.provider, item.provider_symbol_id),
+    )
+    precise_calls = sorted(
+        (call for result in semantic_results for call in result.calls),
+        key=lambda item: (item.provider, item.caller_provider_symbol_id, item.callee_provider_symbol_id, item.anchor.start_line, item.anchor.start_col),
+    )
+    direct_test_import_pairs = {
+        (resolution.importer_path, resolution.target_path)
+        for resolution in import_resolutions
+        if is_test_path(resolution.importer_path)
+        and not is_test_path(resolution.target_path)
+    }
+    precise_symbol_node_ids: dict[tuple[str, str], str] = {}
+    precise_symbol_paths: dict[tuple[str, str], str] = {}
+    for precise_symbol in precise_symbols:
+        file_node_id = file_id(assembly.repo_id, precise_symbol.path)
+        if file_node_id not in assembly.nodes:
+            continue
+        symbol_node_id = symbol_id(assembly.repo_id, precise_symbol.provider, precise_symbol.provider_symbol_id)
+        anchor = precise_symbol.anchor
+        anchor_node_id = anchor_id(assembly.repo_id, precise_symbol.provider, anchor.path, anchor.start_line, anchor.start_col, anchor.end_line, anchor.end_col)
+        assembly.nodes[symbol_node_id] = GraphNode(
+            id=symbol_node_id,
+            kind="symbol",
+            identity={
+                "repo_id": assembly.repo_id,
+                "provider": precise_symbol.provider,
+                "provider_symbol_id": precise_symbol.provider_symbol_id,
+            },
+            facts={
+                "provider": {
+                    "language": precise_symbol.language,
+                    "kind": precise_symbol.kind,
+                    "name": precise_symbol.name,
+                    "qualified_name": precise_symbol.qualified_name,
+                }
+            },
+        )
+        assembly.nodes[anchor_node_id] = GraphNode(
+            id=anchor_node_id,
+            kind="anchor",
+            identity={
+                "repo_id": assembly.repo_id,
+                "provider": precise_symbol.provider,
+                **anchor.to_dict(),
+            },
+        )
+        assembly.add_edge(GraphEdge("DEFINES", file_node_id, symbol_node_id, "resolved", precise_symbol.provider))
+        assembly.add_edge(GraphEdge("ANCHORS", symbol_node_id, anchor_node_id, "resolved", precise_symbol.provider))
+        precise_symbol_node_ids[(precise_symbol.provider, precise_symbol.provider_symbol_id)] = symbol_node_id
+        precise_symbol_paths[(precise_symbol.provider, precise_symbol.provider_symbol_id)] = precise_symbol.path
+
+    for precise_call in precise_calls:
+        caller_node_id = precise_symbol_node_ids.get((precise_call.provider, precise_call.caller_provider_symbol_id))
+        callee_node_id = precise_symbol_node_ids.get((precise_call.provider, precise_call.callee_provider_symbol_id))
+        if not caller_node_id or not callee_node_id:
+            continue
+        assembly.add_edge(
+            GraphEdge(
+                "CALLS",
+                caller_node_id,
+                callee_node_id,
+                "resolved",
+                precise_call.provider,
+                {"scope": precise_call.scope, "anchor": precise_call.anchor.to_dict()},
+            )
+        )
+        caller_path = precise_symbol_paths.get(
+            (precise_call.provider, precise_call.caller_provider_symbol_id),
+            "",
+        )
+        callee_path = precise_symbol_paths.get(
+            (precise_call.provider, precise_call.callee_provider_symbol_id),
+            "",
+        )
+        if (
+            caller_path
+            and callee_path
+            and caller_path != callee_path
+            and is_test_path(caller_path)
+            and not is_test_path(callee_path)
+            and (caller_path, callee_path) not in direct_test_import_pairs
+        ):
+            assembly.add_edge(
+                GraphEdge(
+                    "TESTS_FILE",
+                    file_id(assembly.repo_id, caller_path),
+                    file_id(assembly.repo_id, callee_path),
+                    "resolved",
+                    precise_call.provider,
+                    {
+                        "evidence_type": "direct_test_call",
+                        "confidence": "medium",
+                        "call_confidence": "high",
+                        "test_role_evidence": "path_role",
+                    },
+                )
+            )
+
+
+def _add_import_resolution_edges(
+    import_resolutions: list[ImportResolution], *, assembly: _GraphAssembly,
+) -> None:
+    for resolution in import_resolutions:
+        importer_node_id = file_id(assembly.repo_id, resolution.importer_path)
+        target_node_id = file_id(assembly.repo_id, resolution.target_path)
+        import_node_id = import_ref_id(
+            assembly.repo_id,
+            resolution.importer_path,
+            resolution.language,
+            resolution.raw_import,
+            form=resolution.form,
+            level=resolution.level,
+            module=resolution.module,
+            imported_name=resolution.imported_name,
+        )
+        if importer_node_id not in assembly.nodes or target_node_id not in assembly.nodes or import_node_id not in assembly.nodes:
+            continue
+        assembly.add_edge(
+            GraphEdge(
+                "RESOLVES_TO",
+                import_node_id,
+                target_node_id,
+                "resolved",
+                resolution.provider,
+                {
+                    "importer_path": resolution.importer_path,
+                    "match_kind": resolution.match_kind,
+                },
+            )
+        )
+        assembly.add_edge(
+            GraphEdge(
+                "IMPORTS_FILE",
+                importer_node_id,
+                target_node_id,
+                "resolved",
+                resolution.provider,
+                {
+                    "raw_import": resolution.raw_import,
+                    "match_kind": resolution.match_kind,
+                },
+            )
+        )
+        if is_test_path(resolution.importer_path) and not is_test_path(resolution.target_path):
+            assembly.add_edge(
+                GraphEdge(
+                    "TESTS_FILE",
+                    importer_node_id,
+                    target_node_id,
+                    "resolved",
+                    resolution.provider,
+                    {
+                        "evidence_type": "direct_test_import",
+                        "match_kind": resolution.match_kind,
+                        "confidence": "medium",
+                        "import_confidence": "high",
+                        "test_role_evidence": "path_role",
+                    },
+                )
+            )
+
+
+def _add_tree_sitter_relation_edges(
+    semantic_results: list[SemanticProviderResult], *, assembly: _GraphAssembly,
+) -> None:
+    for result in semantic_results:
+        if result.provider != "tree_sitter_structural":
+            continue
+        module_relations = result.tool.get("module_file_relations", [])
+        for relation in module_relations if isinstance(module_relations, list) else []:
+            if not isinstance(relation, dict):
+                continue
+            from_path = str(relation.get("importer_path") or "")
+            to_path = str(relation.get("target_path") or "")
+            from_node = file_id(assembly.repo_id, from_path)
+            to_node = file_id(assembly.repo_id, to_path)
+            if (not from_path or not to_path or from_path == to_path or
+                from_node not in assembly.nodes or to_node not in assembly.nodes):
+                continue
+            match_kind = str(relation.get("kind") or "")
+            if match_kind not in {
+                "rust_mod_declaration", "java_exact_type_import", "kotlin_exact_type_import",
+            }:
+                continue
+            assembly.add_edge(GraphEdge(
+                "IMPORTS_FILE", from_node, to_node, "resolved", result.provider,
+                {"match_kind": match_kind, "anchor": relation.get("anchor", {})},
+            ))
+            if is_test_path(from_path) and not is_test_path(to_path):
+                assembly.add_edge(GraphEdge(
+                    "TESTS_FILE", from_node, to_node, "resolved", result.provider,
+                    {"evidence_type": "exact_structural_import_by_test", "match_kind": match_kind, "confidence": "high"},
+                ))
+
+
 def build_graph(
     root: Path,
     *,
@@ -241,414 +687,28 @@ def build_graph(
         )
 
     problems = list(index_problems)
-    repo_id = target.id
-    nodes: dict[str, GraphNode] = {
-        repository_id(repo_id): GraphNode(
-            id=repository_id(repo_id),
-            kind="repository",
-            identity=target.to_dict(),
-        )
-    }
-    edges: dict[tuple[str, str, str, str, str], GraphEdge] = {}
-
-    def add_edge(edge: GraphEdge) -> None:
-        edges[(edge.kind, edge.from_id, edge.to_id, edge.assertion, edge.source)] = edge
-
-    def add_imports(
-        entry: CodeIndexEntry, *, provider: str,
-        locations: dict[str, list[dict[str, object]]] | None = None,
-    ) -> None:
-        for declaration in _import_declarations(entry):
-            raw_import = str(declaration["raw_import"])
-            import_node_id = import_ref_id(
-                repo_id,
-                entry.path,
-                entry.language,
-                raw_import,
-                form=str(declaration["form"]),
-                level=int(declaration["level"]),
-                module=str(declaration["module"]),
-                imported_name=str(declaration["imported_name"]),
-            )
-            nodes.setdefault(
-                import_node_id,
-                GraphNode(
-                    id=import_node_id,
-                    kind="import_ref",
-                    identity={
-                        "repo_id": repo_id,
-                        "importer_path": entry.path,
-                        "language": entry.language,
-                        "raw_import": raw_import,
-                        "form": declaration["form"],
-                        "module": declaration["module"],
-                        "imported_name": declaration["imported_name"],
-                        "level": declaration["level"],
-                    },
-                ),
-            )
-            add_edge(GraphEdge("DECLARES_IMPORT", file_id(repo_id, entry.path), import_node_id, "observed", provider, {"locations": (locations or {}).get(raw_import, [])}))
-
-    for entry in entries:
-        file_node = _materialize_component_manifest(
-            _file_node(repo_id, entry),
-            repository_root=target.root_path,
-            registry=component_manifest_registry,
-        )
-        nodes[file_node.id] = file_node
-        add_edge(GraphEdge("CONTAINS", repository_id(repo_id), file_node.id, "observed", "code_index"))
-
-        if entry.language not in {"javascript", "typescript"}:
-            add_imports(entry, provider="code_index")
-
-    knowledge_records, knowledge_problems = knowledge_records_for_graph(root, repo_id=repo_id)
-    problems.extend(
-        Problem("warning", "graph_knowledge_unavailable", problem.message, problem.path, problem.code)
-        for problem in knowledge_problems
+    assembly = _GraphAssembly(target)
+    _add_file_nodes(
+        entries, target=target, component_manifest_registry=component_manifest_registry,
+        assembly=assembly,
     )
-    current_paths = {entry.path for entry in entries}
-    for record in knowledge_records:
-        record_id = str(record.get("id") or "")
-        if not record_id:
-            continue
-        record_status = str(record.get("status") or "")
-        record_node_id = knowledge_id(record_id)
-        nodes[record_node_id] = GraphNode(
-            id=record_node_id,
-            kind="knowledge",
-            identity={"record_id": record_id, "repo_id": repo_id},
-            facts={"record": record},
-        )
-        applies_to = record.get("applies_to", {})
-        for raw_path in applies_to.get("paths", []):
-            if record_status != "active":
-                continue
-            resolution = resolve_repo_selector_path(
-                raw_path,
-                repository_path=target.display_path,
-                known_paths=current_paths,
-            )
-            if resolution.status == RepoSelectorStatus.RESOLVED:
-                add_edge(GraphEdge(
-                    "KNOWLEDGE_APPLIES_TO", record_node_id,
-                    file_id(repo_id, resolution.path), "declared", "knowledge_record",
-                ))
-            else:
-                problems.append(Problem(
-                    "warning", "graph_knowledge_path_unresolved",
-                    f"Knowledge applicability path is {resolution.status.value}",
-                    raw_path,
-                ))
-        graph_source_refs = record.get("source_refs", [])
-        for ref in graph_source_refs:
-            if not isinstance(ref, dict):
-                continue
-            path = str(ref.get("path") or "")
-            if not path:
-                continue
-            source_node_id = document_id(path)
-            nodes.setdefault(
-                source_node_id,
-                GraphNode(
-                    id=source_node_id,
-                    kind="document",
-                    identity={"path": path},
-                    facts={"source_ref": ref},
-                ),
-            )
-            add_edge(
-                GraphEdge(
-                    "KNOWLEDGE_SOURCED_FROM",
-                    record_node_id,
-                    source_node_id,
-                    "recorded",
-                    "knowledge_record",
-                    {"content_sha256": ref.get("content_sha256")},
-                )
-            )
-    provider_entries = semantic_provider_entries(entries)
-    import_resolutions, import_meta = resolve_code_imports(provider_entries, repo=target.root_path)
-    semantic_results = build_semantic_providers(
-        root,
-        target=target,
-        entries=provider_entries,
-        import_resolutions=import_resolutions,
-        cached_results=cached_semantic_results,
+    knowledge_records, knowledge_problems = _add_knowledge_nodes(
+        root, target=target, entries=entries, assembly=assembly, problems=problems,
     )
-    typescript = next((result for result in semantic_results if result.provider == "typescript_compiler"), SemanticProviderResult(provider="typescript_compiler", languages=("javascript", "typescript")))
-    import_locations: dict[str, dict[str, list[dict[str, object]]]] = {}
-    for declaration in typescript.imports:
-        import_locations.setdefault(declaration.path, {}).setdefault(declaration.module, []).append(declaration.anchor.to_dict())
-    analyzed_imports = set(typescript.import_analyzed_paths)
-    entries = [
-        replace(
-            entry, imports=sorted(import_locations.get(entry.path, {})),
-            parse_status="ok" if entry.path in analyzed_imports else "skipped",
-            parse_error="" if entry.path in analyzed_imports else "TypeScript import analysis unavailable",
-        )
-        if entry.language in {"javascript", "typescript"} and entry.classification != "excluded"
-        else entry
-        for entry in entries
-    ]
-    for entry in entries:
-        if entry.language not in {"javascript", "typescript"} or entry.classification == "excluded":
-            continue
-        node = nodes[file_id(repo_id, entry.path)]
-        nodes[node.id] = replace(node, facts={**node.facts, "index": _index_facts(entry)})
-        if entry.path in analyzed_imports:
-            add_imports(entry, provider=typescript.provider, locations=import_locations.get(entry.path))
-    import_resolutions, import_meta = resolve_code_imports(semantic_provider_entries(entries), repo=target.root_path)
-    dart_semantics = next((result for result in semantic_results if result.provider == "dart_analyzer"), None)
-    structured_result = build_structured_file_relations(
-        target.root_path,
-        entries,
-        dart_rpc_invocations=dart_semantics.rpc_invocations if dart_semantics is not None else (),
-        dart_rpc_analyzed_paths=dart_semantics.rpc_analyzed_paths if dart_semantics is not None else (),
-        dart_rpc_failed_paths=dart_semantics.rpc_failed_paths if dart_semantics is not None else (),
+    entries, import_resolutions, import_meta, semantic_results = _analyze_semantic_sources(
+        root, target=target, entries=entries,
+        cached_semantic_results=cached_semantic_results, assembly=assembly,
     )
-    problems.extend(structured_result.problems)
-    for relation in structured_result.relations:
-        from_node_id = file_id(repo_id, relation.from_path)
-        to_node_id = file_id(repo_id, relation.to_path)
-        if from_node_id not in nodes or to_node_id not in nodes:
-            continue
-        evidence = [item.to_dict() for item in relation.evidence]
-        add_edge(
-            GraphEdge(
-                STRUCTURED_EDGE_KIND,
-                from_node_id,
-                to_node_id,
-                "resolved",
-                "structured_file_relations",
-                {
-                    "evidence_type": "structured_file_relation",
-                    "confidence": "medium" if any(item.get("confidence") == "medium" for item in evidence) else "high",
-                    "relations": evidence,
-                },
-            )
-        )
-
-    rpc_facts_by_path: dict[str, list[dict[str, object]]] = {}
-    for fact in dart_semantics.rpc_invocations if dart_semantics is not None else ():
-        rpc_facts_by_path.setdefault(fact.path, []).append(fact.to_dict())
-    rpc_resolutions_by_path: dict[str, list[dict[str, object]]] = {}
-    for resolution in structured_result.rpc_resolutions:
-        rpc_resolutions_by_path.setdefault(resolution.path, []).append(resolution.to_dict())
-    for path in sorted(set(rpc_facts_by_path) | set(rpc_resolutions_by_path)):
-        node_id = file_id(repo_id, path)
-        node = nodes.get(node_id)
-        if node is None:
-            continue
-        resolutions = sorted(rpc_resolutions_by_path.get(path, []), key=lambda item: str(item.get("fact_id") or ""))
-        outcome_counts = {
-            outcome: sum(1 for resolution in resolutions if resolution.get("outcome") == outcome)
-            for outcome in ("linked", "unresolved", "ambiguous", "incomplete")
-        }
-        nodes[node_id] = GraphNode(
-            id=node.id,
-            kind=node.kind,
-            identity=node.identity,
-            facts={
-                **node.facts,
-                "rpc": {
-                    "source_facts": sorted(rpc_facts_by_path.get(path, []), key=lambda item: str(item.get("fact_id") or "")),
-                    "resolutions": resolutions,
-                    "outcome_counts": outcome_counts,
-                },
-            },
-        )
-
-    precise_symbols = sorted(
-        (symbol for result in semantic_results for symbol in result.symbols),
-        key=lambda item: (item.provider, item.provider_symbol_id),
+    structured_result = _add_structured_relations(
+        target=target, entries=entries, semantic_results=semantic_results,
+        assembly=assembly, problems=problems,
     )
-    precise_calls = sorted(
-        (call for result in semantic_results for call in result.calls),
-        key=lambda item: (item.provider, item.caller_provider_symbol_id, item.callee_provider_symbol_id, item.anchor.start_line, item.anchor.start_col),
+    _add_symbol_and_call_nodes(
+        import_resolutions=import_resolutions, semantic_results=semantic_results,
+        assembly=assembly,
     )
-    direct_test_import_pairs = {
-        (resolution.importer_path, resolution.target_path)
-        for resolution in import_resolutions
-        if is_test_path(resolution.importer_path)
-        and not is_test_path(resolution.target_path)
-    }
-    precise_symbol_node_ids: dict[tuple[str, str], str] = {}
-    precise_symbol_paths: dict[tuple[str, str], str] = {}
-    for precise_symbol in precise_symbols:
-        file_node_id = file_id(repo_id, precise_symbol.path)
-        if file_node_id not in nodes:
-            continue
-        symbol_node_id = symbol_id(repo_id, precise_symbol.provider, precise_symbol.provider_symbol_id)
-        anchor = precise_symbol.anchor
-        anchor_node_id = anchor_id(repo_id, precise_symbol.provider, anchor.path, anchor.start_line, anchor.start_col, anchor.end_line, anchor.end_col)
-        nodes[symbol_node_id] = GraphNode(
-            id=symbol_node_id,
-            kind="symbol",
-            identity={
-                "repo_id": repo_id,
-                "provider": precise_symbol.provider,
-                "provider_symbol_id": precise_symbol.provider_symbol_id,
-            },
-            facts={
-                "provider": {
-                    "language": precise_symbol.language,
-                    "kind": precise_symbol.kind,
-                    "name": precise_symbol.name,
-                    "qualified_name": precise_symbol.qualified_name,
-                }
-            },
-        )
-        nodes[anchor_node_id] = GraphNode(
-            id=anchor_node_id,
-            kind="anchor",
-            identity={
-                "repo_id": repo_id,
-                "provider": precise_symbol.provider,
-                **anchor.to_dict(),
-            },
-        )
-        add_edge(GraphEdge("DEFINES", file_node_id, symbol_node_id, "resolved", precise_symbol.provider))
-        add_edge(GraphEdge("ANCHORS", symbol_node_id, anchor_node_id, "resolved", precise_symbol.provider))
-        precise_symbol_node_ids[(precise_symbol.provider, precise_symbol.provider_symbol_id)] = symbol_node_id
-        precise_symbol_paths[(precise_symbol.provider, precise_symbol.provider_symbol_id)] = precise_symbol.path
-
-    for precise_call in precise_calls:
-        caller_node_id = precise_symbol_node_ids.get((precise_call.provider, precise_call.caller_provider_symbol_id))
-        callee_node_id = precise_symbol_node_ids.get((precise_call.provider, precise_call.callee_provider_symbol_id))
-        if not caller_node_id or not callee_node_id:
-            continue
-        add_edge(
-            GraphEdge(
-                "CALLS",
-                caller_node_id,
-                callee_node_id,
-                "resolved",
-                precise_call.provider,
-                {"scope": precise_call.scope, "anchor": precise_call.anchor.to_dict()},
-            )
-        )
-        caller_path = precise_symbol_paths.get(
-            (precise_call.provider, precise_call.caller_provider_symbol_id),
-            "",
-        )
-        callee_path = precise_symbol_paths.get(
-            (precise_call.provider, precise_call.callee_provider_symbol_id),
-            "",
-        )
-        if (
-            caller_path
-            and callee_path
-            and caller_path != callee_path
-            and is_test_path(caller_path)
-            and not is_test_path(callee_path)
-            and (caller_path, callee_path) not in direct_test_import_pairs
-        ):
-            add_edge(
-                GraphEdge(
-                    "TESTS_FILE",
-                    file_id(repo_id, caller_path),
-                    file_id(repo_id, callee_path),
-                    "resolved",
-                    precise_call.provider,
-                    {
-                        "evidence_type": "direct_test_call",
-                        "confidence": "medium",
-                        "call_confidence": "high",
-                        "test_role_evidence": "path_role",
-                    },
-                )
-            )
-
-    for resolution in import_resolutions:
-        importer_node_id = file_id(repo_id, resolution.importer_path)
-        target_node_id = file_id(repo_id, resolution.target_path)
-        import_node_id = import_ref_id(
-            repo_id,
-            resolution.importer_path,
-            resolution.language,
-            resolution.raw_import,
-            form=resolution.form,
-            level=resolution.level,
-            module=resolution.module,
-            imported_name=resolution.imported_name,
-        )
-        if importer_node_id not in nodes or target_node_id not in nodes or import_node_id not in nodes:
-            continue
-        add_edge(
-            GraphEdge(
-                "RESOLVES_TO",
-                import_node_id,
-                target_node_id,
-                "resolved",
-                resolution.provider,
-                {
-                    "importer_path": resolution.importer_path,
-                    "match_kind": resolution.match_kind,
-                },
-            )
-        )
-        add_edge(
-            GraphEdge(
-                "IMPORTS_FILE",
-                importer_node_id,
-                target_node_id,
-                "resolved",
-                resolution.provider,
-                {
-                    "raw_import": resolution.raw_import,
-                    "match_kind": resolution.match_kind,
-                },
-            )
-        )
-        if is_test_path(resolution.importer_path) and not is_test_path(resolution.target_path):
-            add_edge(
-                GraphEdge(
-                    "TESTS_FILE",
-                    importer_node_id,
-                    target_node_id,
-                    "resolved",
-                    resolution.provider,
-                    {
-                        "evidence_type": "direct_test_import",
-                        "match_kind": resolution.match_kind,
-                        "confidence": "medium",
-                        "import_confidence": "high",
-                        "test_role_evidence": "path_role",
-                    },
-                )
-            )
-
-    # Exact AST-proven Rust module declarations and Java/Kotlin type imports
-    # are source-anchored edges, not lexical file-name coincidences.
-    # Provider cache validates this tool payload as part of its source digest.
-    for result in semantic_results:
-        if result.provider != "tree_sitter_structural":
-            continue
-        module_relations = result.tool.get("module_file_relations", [])
-        for relation in module_relations if isinstance(module_relations, list) else []:
-            if not isinstance(relation, dict):
-                continue
-            from_path = str(relation.get("importer_path") or "")
-            to_path = str(relation.get("target_path") or "")
-            from_node = file_id(repo_id, from_path)
-            to_node = file_id(repo_id, to_path)
-            if (not from_path or not to_path or from_path == to_path or
-                from_node not in nodes or to_node not in nodes):
-                continue
-            match_kind = str(relation.get("kind") or "")
-            if match_kind not in {
-                "rust_mod_declaration", "java_exact_type_import", "kotlin_exact_type_import",
-            }:
-                continue
-            add_edge(GraphEdge(
-                "IMPORTS_FILE", from_node, to_node, "resolved", result.provider,
-                {"match_kind": match_kind, "anchor": relation.get("anchor", {})},
-            ))
-            if is_test_path(from_path) and not is_test_path(to_path):
-                add_edge(GraphEdge(
-                    "TESTS_FILE", from_node, to_node, "resolved", result.provider,
-                    {"evidence_type": "exact_structural_import_by_test", "match_kind": match_kind, "confidence": "high"},
-                ))
+    _add_import_resolution_edges(import_resolutions, assembly=assembly)
+    _add_tree_sitter_relation_edges(semantic_results, assembly=assembly)
 
     parse_error_count = int(summary.get("parse_error") or 0)
     provider_coverage = {
@@ -734,8 +794,8 @@ def build_graph(
             ],
             "provider_coverage": {name: coverage.to_dict() for name, coverage in sorted(provider_coverage.items())},
         },
-        nodes=list(nodes.values()),
-        edges=list(edges.values()),
+        nodes=list(assembly.nodes.values()),
+        edges=list(assembly.edges.values()),
         capabilities=["repository", "file", "import_ref", "document", "knowledge", "symbol", "anchor", "import_resolution", "same_file_calls", "cross_file_import_calls", "direct_tests", "structured_file_relations", "rpc_resolution"],
     ).with_digest()
     return snapshot, problems, {

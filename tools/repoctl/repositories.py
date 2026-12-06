@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .io import RepoctlError, atomic_write
+from .repository_git import observe_repo_git_state
 
 
 REPO_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
@@ -286,13 +287,11 @@ def default_repo_target(root: Path, *, layout: RepoLayout | None = None) -> Repo
         return None
     if len(layout.targets) > 1:
         raise RepoctlError("multiple product repositories configured; pass --repo-id", code="repository_selector_required")
-    return _require_git_target(root, layout.targets[0])
+    return _require_git_target(layout.targets[0])
 
 
-def _require_git_target(root: Path, target: RepoTarget) -> RepoTarget:
-    from .git import repo_git_state
-
-    state = repo_git_state(root, target)
+def _require_git_target(target: RepoTarget) -> RepoTarget:
+    state = observe_repo_git_state(target)
     if not state.available:
         raise RepoctlError(state.reason, code="repository_git_unavailable", path=state.repo_path or target.display_path)
     return target
@@ -314,19 +313,17 @@ def require_repo_target(root: Path, repo_id: str | None = None, *, layout: RepoL
     if repo_id:
         for target in layout.targets:
             if target.id == repo_id:
-                return _require_git_target(root, target)
+                return _require_git_target(target)
         raise RepoctlError(f"repository not found: {repo_id}", code="repository_not_found")
     if len(layout.targets) > 1:
         raise RepoctlError("multiple product repositories configured; pass --repo-id", code="repository_selector_required")
-    return _require_git_target(root, layout.targets[0])
+    return _require_git_target(layout.targets[0])
 
 
 def repo_check_problems(root: Path, layout: RepoLayout) -> list[dict[str, str]]:
-    from .git import repo_git_state
-
     problems: list[dict[str, str]] = []
     for target in layout.targets:
-        state = repo_git_state(root, target)
+        state = observe_repo_git_state(target)
         if not state.available:
             problems.append(
                 {

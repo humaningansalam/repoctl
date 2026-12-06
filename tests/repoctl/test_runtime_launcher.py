@@ -8,7 +8,6 @@ import sys
 import venv
 from pathlib import Path
 
-import pytest
 
 
 def _fake_runtime(tmp_path: Path) -> Path:
