@@ -55,6 +55,32 @@ def test_single_direct_repository_and_git_worktree(tmp_path: Path) -> None:
     assert (selected.root_path / ".git").is_file()
 
 
+@pytest.mark.parametrize(("relative", "identity"), [("repos", "service"), (".", "main")])
+def test_pin_direct_repository_and_retry(tmp_path: Path, relative: str, identity: str) -> None:
+    init_repo(tmp_path / relative)
+    assert require_repo_target(tmp_path).id == "main"
+
+    selected = adopt_repositories(tmp_path, path=relative, repo_id=identity).targets
+    assert [target.to_dict() for target in selected] == [
+        {"id": identity, "path": relative, "identity_source": "pinned"}
+    ]
+    settings = {"repositories": [{"id": identity, "path": relative, "note": "owned by project"}]}
+    write_settings(tmp_path, settings)
+    path = tmp_path / "docs/repoctl.json"
+    before = path.read_bytes()
+    assert adopt_repositories(tmp_path, path=relative).targets == selected
+    with pytest.raises(RepoctlError, match="duplicate"):
+        adopt_repositories(tmp_path, path=relative, repo_id="different")
+    assert adopt_repositories(tmp_path, all_candidates=True).targets == selected
+    assert path.read_bytes() == before
+
+    init_repo(tmp_path / "extra")
+    adopt_repositories(tmp_path, path="extra", repo_id="extra")
+    assert json.loads(path.read_bytes())["repositories"] == [
+        *settings["repositories"], {"id": "extra", "path": "extra"}
+    ]
+
+
 def test_registered_repository_excludes_its_worktrees_but_not_clones(tmp_path: Path) -> None:
     source = tmp_path / "repos/main"
     init_repo(source)

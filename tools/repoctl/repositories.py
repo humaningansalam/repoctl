@@ -349,21 +349,36 @@ def repo_check_problems(root: Path, layout: RepoLayout) -> list[dict[str, str]]:
 
 
 def adopt_repositories(root: Path, *, all_candidates: bool = False, path: str = "", repo_id: str = "") -> RepoLayout:
-    layout = repo_layout(root)
+    settings = load_workspace_settings(root)
+    layout = _layout_from_settings(root, settings)
     if all_candidates and repo_id:
         raise RepoctlError("--id selects one repository; omit it with --all")
     if all_candidates:
         selected = [(candidate.suggested_id, candidate.display_path) for candidate in layout.candidates]
     else:
         rel = _safe_rel(path)
-        selected = [(repo_id or ("main" if rel == "repos" else _suggested_id_for_candidate(rel)), rel)]
+        default_id = "main" if rel in {".", "repos"} else _suggested_id_for_candidate(rel)
+        identity = repo_id or next((target.id for target in layout.targets if target.display_path == rel), default_id)
+        selected = [(identity, rel)]
     if not selected:
+        if settings.get("repositories"):
+            return layout
         raise RepoctlError("no repository candidates to adopt")
-    settings = load_workspace_settings(root)
-    entries = [{"id": target.id, "path": target.display_path} for target in layout.targets]
+    selected_paths = {rel for _, rel in selected}
+    entries = list(settings.get("repositories") or [])
+    for target in layout.targets:
+        if target.identity_source == RepositoryIdentitySource.RESERVED and target.display_path not in selected_paths:
+            entries.append({"id": target.id, "path": target.display_path})
+    pinned = {
+        (target.id, target.display_path) for target in layout.targets
+        if target.identity_source == RepositoryIdentitySource.PINNED
+    }
     for identity, rel in selected:
         _target(root, identity, rel, identity_source="pinned")
-        entries.append({"id": identity, "path": rel})
+        if (identity, rel) not in pinned:
+            entries.append({"id": identity, "path": rel})
+    if entries == settings.get("repositories"):
+        return layout
     new_settings = {**settings, "repositories": entries}
     validated = _layout_from_settings(root, new_settings)
     atomic_write(root / "docs/repoctl.json", json.dumps(new_settings, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
