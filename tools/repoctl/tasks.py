@@ -226,7 +226,7 @@ TASK_DOC_COPY: dict[str, dict[str, Any]] = {
         "live_child_summary": "<!-- Child tasks are discovered from child frontmatter `parent`, not this list. -->",
         "non_live_child_summary": "<!-- Non-live child summaries may be added here after children exist. -->",
         "task_goal": "Deliver `{title}` as the smallest coherent change.",
-        "task_handoff_next": "Start the task, inspect `{repo_hint}`, and record Discovery before editing.",
+        "task_handoff_next": "Read the Task and record the files needed for the change.",
         "task_handoff_done": "Chosen files match the actual changes and repoctl finish records the result.",
         "verification_pending": "Optional notes.",
         "context_docs": "<!-- Add only the minimum context docs needed for this task, or leave empty. -->",
@@ -259,7 +259,7 @@ TASK_DOC_COPY: dict[str, dict[str, Any]] = {
         "live_child_summary": "<!-- Child task는 이 목록이 아니라 child frontmatter `parent`에서 찾는다. -->",
         "non_live_child_summary": "<!-- Child가 생긴 뒤 non-live child 요약을 여기에 추가할 수 있다. -->",
         "task_goal": "`{title}`를 가장 작은 일관된 변경으로 완수한다.",
-        "task_handoff_next": "작업을 시작하고 `{repo_hint}`를 확인한 뒤 편집 전에 Discovery를 기록한다.",
+        "task_handoff_next": "작업 문서를 읽고 변경에 필요한 파일을 기록한다.",
         "task_handoff_done": "Chosen files와 실제 변경이 일치하고 repoctl finish가 결과를 기록함.",
         "verification_pending": "선택 메모.",
         "context_docs": "<!-- 이 작업에 필요한 최소 context docs만 추가한다. 없으면 비워 둔다. -->",
@@ -289,24 +289,20 @@ def _render_created_handoff(
     copy: dict[str, Any],
     task_type: str,
     title: str,
-    task_id: str,
     task_path: str,
-    repo_hint: str,
 ) -> str:
     if task_type == "parent":
-        return (
-            f"{HANDOFF_GENERATED_MARKER}\n"
-            f"- Next exact step: {copy['parent_handoff_next'].format(title=title)}\n"
-            f"- First file to open: `{task_path}`\n"
-            "- First command to run: `./scripts/repoctl task list --json`\n"
-            f"- Done when: {copy['parent_handoff_done']}\n"
-        )
+        next_step = copy["parent_handoff_next"].format(title=title)
+        done = copy["parent_handoff_done"]
+    else:
+        next_step = copy["task_handoff_next"]
+        done = copy["task_handoff_done"]
     return (
         f"{HANDOFF_GENERATED_MARKER}\n"
-        f"- Next exact step: {copy['task_handoff_next'].format(repo_hint=repo_hint)}\n"
+        f"- Next exact step: {next_step}\n"
         f"- First file to open: `{task_path}`\n"
-        f"- First command to run: `./scripts/repoctl task start {task_id} --json`\n"
-        f"- Done when: {copy['task_handoff_done']}\n"
+        f"- First command to run: `cat {task_path}`\n"
+        f"- Done when: {done}\n"
     )
 
 
@@ -5458,9 +5454,7 @@ def _apply_creation_defaults(
             copy=copy,
             task_type="parent",
             title=title,
-            task_id=task_id,
             task_path=rel_path.as_posix(),
-            repo_hint=repo_hint,
         )
         text = replace_section(text, "Live Child Tasks", f"{copy['live_child_summary']}\n")
         text = replace_section(text, "Non-Live Child Tasks", f"{copy['non_live_child_summary']}\n")
@@ -5470,9 +5464,7 @@ def _apply_creation_defaults(
             copy=copy,
             task_type="task",
             title=title,
-            task_id=task_id,
             task_path=rel_path.as_posix(),
-            repo_hint=repo_hint,
         )
     if parent:
         work_area += f"- Parent task: `{parent}`\n"

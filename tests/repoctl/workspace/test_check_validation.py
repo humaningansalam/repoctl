@@ -159,7 +159,7 @@ def test_check_fix_board_renders_live_tasks_only(tmp_path: Path, monkeypatch) ->
     add_task(tmp_path, "T-20260609184046Z--alpha.md", task_text("T-20260609184046Z", status="todo"))
     add_task(tmp_path, "T-20260609184047Z--done-child.md", task_text("T-20260609184047Z", status="done", parent="T-20260609184046Z"))
     (tmp_path / "docs/BOARD.md").write_text(
-        "# BOARD\n\n## Board\n\n- docs/tasks/T-20260609184047Z--done-child.md\n\n## Backlog\n\nkeep\n",
+        "# BOARD\n\n## Board\n\nReview notes here.\n- obsolete registry syntax\n- docs/tasks/T-20260609184047Z--done-child.md\n\n## Backlog\n\nkeep\n",
         encoding="utf-8",
     )
     monkeypatch.setattr("tools.repoctl.cli.find_workspace_root", lambda: tmp_path)
@@ -169,6 +169,8 @@ def test_check_fix_board_renders_live_tasks_only(tmp_path: Path, monkeypatch) ->
     assert exit_code == 0
     board = (tmp_path / "docs/BOARD.md").read_text(encoding="utf-8")
     assert parse_board(board) == ["docs/tasks/T-20260609184046Z--alpha.md"]
+    assert "Review notes here." in board
+    assert "obsolete registry syntax" not in board
     assert "## Backlog\n\nkeep" in board
 
 

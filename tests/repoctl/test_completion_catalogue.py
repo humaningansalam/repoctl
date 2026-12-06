@@ -652,10 +652,12 @@ def test_release_archive_closes_first_and_later_completion_tails_and_recovers(
         for action in failed["next_actions"]
         if action.get("kind") == "completion_catalogue_rebuild"
     )
-    assert recovery["command"] == "./scripts/repoctl history rebuild --repo-id main --json"
+    args = shlex.split(str(recovery["command"]))
+    assert args == ["env", f"REPOCTL_WORKSPACE_ROOT={root}", str(runtime / "scripts/repoctl"),
+                    "history", "rebuild", "--repo-id", "main", "--json"]
     repaired = subprocess.run(
-        shlex.split(str(recovery["command"])),
-        cwd=root,
+        args,
+        cwd=tmp_path,
         env={**os.environ, "UV_CACHE_DIR": str(root.parent / "uv-cache")},
         text=True,
         stdout=subprocess.PIPE,

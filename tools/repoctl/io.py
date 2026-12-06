@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import socket
 import time
 import uuid
@@ -39,6 +40,15 @@ def _is_workspace_root(candidate: Path) -> bool:
         and (candidate / "docs/BOARD.md").is_file()
         and (candidate / "docs/tasks").is_dir()
     )
+
+
+def repoctl_command_prefix() -> str:
+    """Shell prefix for this runtime and its selected workspace."""
+    workspace = os.environ.get("REPOCTL_WORKSPACE_ROOT")
+    if workspace is None:
+        return "./scripts/repoctl"
+    launcher = Path(__file__).resolve().parents[2] / "scripts/repoctl"
+    return shlex.join(["env", f"REPOCTL_WORKSPACE_ROOT={workspace}", str(launcher)])
 
 
 def find_workspace_root() -> Path:

@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import PurePosixPath
 from typing import Any
 
+from .io import repoctl_command_prefix
+
 
 PRIORITY_ORDER = {"required": 0, "recommended": 1, "conditional": 2}
 GRAPH_MAINTENANCE = {
@@ -64,7 +66,7 @@ def prioritize_next_actions(envelope: dict[str, Any]) -> list[dict[str, Any]]:
                 0,
                 {
                     "label": "Finish the task once product acceptance has been checked",
-                    "command": f"./scripts/repoctl task finish {task_id} --json",
+                    "command": f"{repoctl_command_prefix()} task finish {task_id} --json",
                     "kind": "task_finish",
                     "source": "data.finish_ready",
                 },

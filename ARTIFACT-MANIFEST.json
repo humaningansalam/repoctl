@@ -7,8 +7,8 @@
     },
     {
       "path": "README.md",
-      "sha256": "9dcf37b9b4ac7b525f2f3b48ba423fe9e1913e414ce72fcee83b50c6c86c74de",
-      "size": 4403
+      "sha256": "4a508be22f82e56b9f6fda03903ce39204237c0c4a9ac572f4f9f4344159a310",
+      "size": 4718
     },
     {
       "path": "contracts/template-document-v1.json",
@@ -107,12 +107,12 @@
     },
     {
       "path": "pyproject.toml",
-      "sha256": "8578502041003de1c404f2aa4b56960648f8b9a2ea1e39aafe872b8cd276acbc",
+      "sha256": "41b391d3f5d2faa79e78d2e0be144e0d32ead032c3c3293f7b8b8666bee59898",
       "size": 499
     },
     {
       "path": "repoctl-upgrade-manifest.json",
-      "sha256": "2188fdd7cfacae1caa9046112565fc934556493da57a112b72001e5646e95311",
+      "sha256": "566f625ed3ed86aa764c439de2e43dd80a0f024d6d39738b30f65e0f8678c1a7",
       "size": 3803
     },
     {
@@ -137,18 +137,18 @@
     },
     {
       "path": "tools/repoctl/action_guidance.py",
-      "sha256": "a964d89827adde1171145e4be8a74a5e77e2742b5ee62295187b3cc9bdfa9311",
-      "size": 4017
+      "sha256": "6febc29b9b31ef1b267a4b59e9d09c6ed8be025e910ed438f9d5d8959b486ed4",
+      "size": 4066
     },
     {
       "path": "tools/repoctl/board.py",
-      "sha256": "4293d71e03a218bf6939178bee8d6da136e59423ae8edfd5af93c59bf350cb17",
-      "size": 6016
+      "sha256": "097d313866fe74b984c350bd627c15c0e41a012cced26fe6965d90d738355d29",
+      "size": 6579
     },
     {
       "path": "tools/repoctl/cli.py",
-      "sha256": "389b7e3ba9ff839d2845dd74531a56eed443f62145de49c29b0b8b997e182211",
-      "size": 337044
+      "sha256": "d2fee5622367afd4d22e3c555274edb72f7249315aa413995686e482ae7a405c",
+      "size": 337739
     },
     {
       "path": "tools/repoctl/code_index.py",
@@ -282,8 +282,8 @@
     },
     {
       "path": "tools/repoctl/io.py",
-      "sha256": "89ce4a9f7cf109ee399c43e501e77d2b5effe34681f72358a434aaf980b0121a",
-      "size": 6098
+      "sha256": "473eda4bf3a49c0e75c7145f77b17fbe3867119030b723313d42dfbc94d1934a",
+      "size": 6492
     },
     {
       "path": "tools/repoctl/knowledge_migration.py",
@@ -367,8 +367,8 @@
     },
     {
       "path": "tools/repoctl/task_history_migration.py",
-      "sha256": "45b511be60bb79c4d174586b4fd9814ecb50683c4b3bb24c38cda22b20fa86c0",
-      "size": 41251
+      "sha256": "7daa587210b03fde07c2276be22121403d1a7c2e1d3ec9025c607314e995c8a2",
+      "size": 41301
     },
     {
       "path": "tools/repoctl/task_semantic_lint.py",
@@ -377,8 +377,8 @@
     },
     {
       "path": "tools/repoctl/tasks.py",
-      "sha256": "958ca89c390d01554ee88c8de387e920e3b5e087a2ed767654c13fb9e4f7a0e9",
-      "size": 259844
+      "sha256": "dabe8d5eba5981e1e3b88621f8aabbc0e4b73c036cd2e58a865514002c0fbe3b",
+      "size": 259403
     },
     {
       "path": "tools/repoctl/template_contract.py",
@@ -392,13 +392,13 @@
     },
     {
       "path": "uv.lock",
-      "sha256": "9e506a1cf6a9b91e8ea62d8ca21422128983fe86e5e2c0092363f11a4f723a50",
+      "sha256": "91dd106a86e8d4a95bf8395b278b6ed1bb0a98f4fc88a8582338cb90dbd8d0f1",
       "size": 27453
     }
   ],
   "license_sha256": "0a5af618ecaee7a1eed1987c782fd9b8c8cb194b72c8ff839f612db91cf9e193",
   "package": "repoctl",
-  "package_version": "0.16.2",
+  "package_version": "0.16.3",
   "schema": "repoctl.separation.release-artifact",
   "schema_version": 1,
   "source_version": "0.15.3",

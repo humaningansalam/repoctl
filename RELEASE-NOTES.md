@@ -1,4 +1,18 @@
-# repoctl v0.16.2 — precise sibling attribution and Chosen overlap warnings
+# repoctl v0.16.3 — run Task commands from an external workspace
+
+- When repoctl runs outside the document workspace, its suggested bind, doctor, and finish commands include the selected runtime and workspace. The commands run directly from another directory, including when a path contains spaces or an apostrophe.
+- New Task and Parent Task Handoffs open their own document from the workspace root. The first command remains usable after moving the workspace. Existing authored Handoff commands are preserved.
+- Adding or completing a Task preserves other Board text, including notes and comments among the Task entries.
+
+Use this patch with the published agent-handoff-template v1.0.0. Extract the runtime in its own directory and run the following from that directory, replacing the workspace path with yours.
+
+```sh
+REPOCTL_WORKSPACE_ROOT="/absolute/path/to/workspace" ./scripts/repoctl task resume --json
+```
+
+---
+
+## Previous release: repoctl v0.16.2 — precise sibling attribution and Chosen overlap warnings
 
 Prepared: 2026-11-10 (KST). Independent patch release. The agent-handoff-template document contract remains **1.0.0**; no template release or embedded runtime migration is required.
 

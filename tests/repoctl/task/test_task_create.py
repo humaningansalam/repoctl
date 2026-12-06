@@ -124,12 +124,19 @@ def test_task_create_registers_board_plain_path(tmp_path: Path, monkeypatch, cap
     write_workspace(tmp_path)
     monkeypatch.setattr("tools.repoctl.cli.find_workspace_root", lambda: tmp_path)
 
-    assert main(["task", "create", "--slug", "plain-path", "Plain Path", "--json"]) == 0
+    board_path = tmp_path / "docs/BOARD.md"
+    authored = board_path.read_text().replace("## Board\n", "## Board\n\nTriage note for the owner.\n<!-- Keep this comment. -->\n")
+    board_path.write_text(authored)
+    assert main(["task", "create", "--slug", "plain-path", "--area", "docs", "--start", "Plain Path", "--json"]) == 0
 
-    path = json.loads(capsys.readouterr().out)["data"]["path"]
-    board = (tmp_path / "docs/BOARD.md").read_text(encoding="utf-8")
+    data = json.loads(capsys.readouterr().out)["data"]
+    path = data["path"]
+    board = board_path.read_text(encoding="utf-8")
     assert f"- {path}\n" in board
     assert "status" not in board.split("## Board", 1)[1].split("## Backlog", 1)[0]
+    assert board.replace(f"- {path}\n", "") == authored
+    assert main(["task", "finish", data["task_id"], "--json"]) == 0
+    assert board_path.read_text() == authored
 
 
 def test_task_create_rejects_multiline_title(tmp_path: Path, monkeypatch, capsys) -> None:

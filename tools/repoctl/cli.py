@@ -30,7 +30,7 @@ from .graph_workflow import query_graph_workflow, evaluate_workflow_benchmark
 from .graph_model import digest_data
 from .graph_store import compact_graph_freshness, graph_materialization_freshness, graph_stale_paths, load_materialized_graph, materialize_graph
 from .graph_structured_relations import STRUCTURED_EDGE_KIND
-from .io import RepoctlError, atomic_write, find_workspace_root, repoctl_lock
+from .io import RepoctlError, atomic_write, find_workspace_root, repoctl_lock, repoctl_command_prefix
 from .knowledge_records import (
     KnowledgeArtifactErrorCode,
     add_knowledge_record,
@@ -413,7 +413,7 @@ def _recovery_action(kind: NextActionKind, *, repo_id: str, source: str) -> dict
         selector = f" --repo-id {repo_id}" if repo_id else " --workspace"
         return {
             "label": "Rebuild completion history from validated cold receipts",
-            "command": f"./scripts/repoctl history rebuild{selector} --json",
+            "command": f"{repoctl_command_prefix()} history rebuild{selector} --json",
             "kind": kind,
             "source": source,
         }
@@ -428,7 +428,7 @@ def _recovery_action(kind: NextActionKind, *, repo_id: str, source: str) -> dict
     rebuild = " --rebuild" if kind is NextActionKind.GRAPH_REBUILD else ""
     return {
         "label": label,
-        "command": f"./scripts/repoctl {leaf} --repo-id {repo_id}{rebuild} --json",
+        "command": f"{repoctl_command_prefix()} {leaf} --repo-id {repo_id}{rebuild} --json",
         "kind": kind,
         "source": source,
     }
@@ -514,10 +514,10 @@ def _next_actions_for_problems(problems: list[Any], *, data: dict[str, Any] | No
                 selector_kind = str(selector.get("kind") or "")
                 selector_value = str(selector.get("value") or "")
                 if selector_kind == "file" and selector_value:
-                    command = f"./scripts/repoctl graph query --repo-id {repo_id} --file {shlex.quote(selector_value)} --json"
+                    command = f"{repoctl_command_prefix()} graph query --repo-id {repo_id} --file {shlex.quote(selector_value)} --json"
                 elif selector_kind == "symbol" and selector_value and str(selector.get("in_file") or ""):
                     command = (
-                        f"./scripts/repoctl graph query --repo-id {repo_id} --symbol {shlex.quote(selector_value)} "
+                        f"{repoctl_command_prefix()} graph query --repo-id {repo_id} --symbol {shlex.quote(selector_value)} "
                         f"--in-file {shlex.quote(str(selector['in_file']))} --json"
                     )
                 else:
@@ -530,11 +530,11 @@ def _next_actions_for_problems(problems: list[Any], *, data: dict[str, Any] | No
                     }
                 )
         if code == "task_not_found":
-            add({"label": "List live tasks", "command": "./scripts/repoctl task list --json"})
+            add({"label": "List live tasks", "command": f"{repoctl_command_prefix()} task list --json"})
             add({"label": "Open Board task registry", "path": "docs/BOARD.md"})
         elif code == "repository_not_found":
-            add({"label": "Inspect configured repositories", "command": "./scripts/repoctl repo list --json"})
-            add({"label": "Adopt detected product repositories", "command": "./scripts/repoctl repo adopt --all --json"})
+            add({"label": "Inspect configured repositories", "command": f"{repoctl_command_prefix()} repo list --json"})
+            add({"label": "Adopt detected product repositories", "command": f"{repoctl_command_prefix()} repo adopt --all --json"})
         elif code in {"repository_selector_required", "repository_identity_unbound"}:
             candidates = (data or {}).get("repository_candidates")
             if isinstance(candidates, list):
@@ -544,11 +544,11 @@ def _next_actions_for_problems(problems: list[Any], *, data: dict[str, Any] | No
                     repo_id = str(candidate.get("suggested_id") or candidate.get("id") or "")
                     candidate_path = str(candidate.get("path") or "")
                     if code == "repository_identity_unbound" and repo_id and candidate_path:
-                        add({"label": f"Adopt repository {repo_id}", "command": f"./scripts/repoctl repo adopt {shlex.quote(candidate_path)} --id {shlex.quote(repo_id)} --json"})
+                        add({"label": f"Adopt repository {repo_id}", "command": f"{repoctl_command_prefix()} repo adopt {shlex.quote(candidate_path)} --id {shlex.quote(repo_id)} --json"})
                     elif repo_id:
-                        add({"label": f"Inspect repository {repo_id}", "command": f"./scripts/repoctl repo show {shlex.quote(repo_id)} --json"})
+                        add({"label": f"Inspect repository {repo_id}", "command": f"{repoctl_command_prefix()} repo show {shlex.quote(repo_id)} --json"})
             if not candidates:
-                add({"label": "Inspect repository identities", "command": "./scripts/repoctl repo list --json"})
+                add({"label": "Inspect repository identities", "command": f"{repoctl_command_prefix()} repo list --json"})
         elif code in {"repo_git_unavailable", "repository_git_unavailable"}:
             repo_path = path or str(_mapping_at(data, "repository").get("path") or "repos")
             add({"label": f"Initialize {repo_path} as an independent git repository", "command": f"git init {shlex.quote(repo_path)}"})
@@ -556,7 +556,7 @@ def _next_actions_for_problems(problems: list[Any], *, data: dict[str, Any] | No
             add({"label": "Inspect repoctl lock before removing it", "path": _problem_path(problem) or "docs/tasks/.repoctl.lock.d"})
         elif code == "missing_repometa_policy":
             repo_id = _selected_repo_id(data)
-            add({"label": "Initialize repository metadata", "command": f"./scripts/repoctl meta init --repo-id {shlex.quote(repo_id)} --json"})
+            add({"label": "Initialize repository metadata", "command": f"{repoctl_command_prefix()} meta init --repo-id {shlex.quote(repo_id)} --json"})
         elif code == "annotation_required":
             repository = _mapping_at(data, "repository")
             repo_path = str(repository.get("path") or "").rstrip("/")
@@ -565,7 +565,7 @@ def _next_actions_for_problems(problems: list[Any], *, data: dict[str, Any] | No
             add(
                 {
                     "label": "Add required metadata annotation",
-                    "command": f"./scripts/repoctl meta show {shlex.quote(rel)} --repo-id {shlex.quote(repo_id)} --json",
+                    "command": f"{repoctl_command_prefix()} meta show {shlex.quote(rel)} --repo-id {shlex.quote(repo_id)} --json",
                     "path": path,
                     "kind": NextActionKind.METADATA_INPUT,
                     "source": "problems[].path",
@@ -580,19 +580,19 @@ def _next_actions_for_problems(problems: list[Any], *, data: dict[str, Any] | No
             task_id = str((data or {}).get("task_id") or "")
             add({"label": "Open and fix task frontmatter", "path": path or (f"docs/tasks/{task_id}.md" if task_id else "docs/tasks/")})
         elif code in {"invalid_task_id", "invalid_task_id_format"}:
-            add({"label": "Use task id format T-YYYYMMDDHHMMSSZ", "command": "./scripts/repoctl task list --json"})
+            add({"label": "Use task id format T-YYYYMMDDHHMMSSZ", "command": f"{repoctl_command_prefix()} task list --json"})
         elif code == "invalid_area":
-            add({"label": "Choose one of the area values shown by task create --help", "command": "./scripts/repoctl task create --help"})
+            add({"label": "Choose one of the area values shown by task create --help", "command": f"{repoctl_command_prefix()} task create --help"})
         elif code == "invalid_repo_ref":
-            add({"label": "Inspect stable repository identities before creating the task", "command": "./scripts/repoctl repo list --json"})
+            add({"label": "Inspect stable repository identities before creating the task", "command": f"{repoctl_command_prefix()} repo list --json"})
         elif code == "repo_ref_non_repo_area":
-            add({"label": "Review task create repository and area inputs", "command": "./scripts/repoctl task create --help"})
+            add({"label": "Review task create repository and area inputs", "command": f"{repoctl_command_prefix()} task create --help"})
         elif code == "metadata_coverage_empty":
             add({"label": "Choose the first sparse metadata path and values", "path": "docs/workflows/repo-metadata.md", "kind": NextActionKind.METADATA_INPUT})
         elif code == "board_missing_live_task":
-            add({"label": "Repair Board registry", "command": "./scripts/repoctl check --fix-board --json"})
+            add({"label": "Repair Board registry", "command": f"{repoctl_command_prefix()} check --fix-board --json"})
         elif code in {"missing_upgrade_manifest", "invalid_upgrade_source", "missing_upgrade_plan", "upgrade_plan_stale", "upgrade_plan_workspace_mismatch"}:
-            add({"label": "Review or regenerate the upgrade plan from an existing release checkout", "command": "./scripts/repoctl upgrade plan --help"})
+            add({"label": "Review or regenerate the upgrade plan from an existing release checkout", "command": f"{repoctl_command_prefix()} upgrade plan --help"})
         elif code == "upgrade_plan_has_conflicts":
             add({"label": "Inspect plan conflicts before applying", "path": path})
         elif code in {"graph_retrieval_corpus_file_missing", "graph_retrieval_corpus_file_digest_drift"}:
@@ -613,7 +613,7 @@ def _next_actions_for_problems(problems: list[Any], *, data: dict[str, Any] | No
     query = str(query_data.get("text") or "").strip()
     repo_id = _selected_repo_id(data)
     if query and repo_id and (context_resume_requested or any(action.get("kind") in recovery_kinds for action in actions)):
-        command = f"./scripts/repoctl graph search {shlex.quote(query)}"
+        command = f"{repoctl_command_prefix()} graph search {shlex.quote(query)}"
         mode = str(query_data.get("mode") or "")
         if mode and mode != "auto":
             command += f" --mode {shlex.quote(mode.replace('_', '-'))}"
@@ -647,7 +647,7 @@ def _task_next_actions(problems: list[Any], data: dict[str, Any]) -> list[dict[s
     if context_changes and task_id:
         add({
             "label": "Review changed Context Docs before trusting the bound Handoff",
-            "command": f"./scripts/repoctl task show {task_id} --section 'Context Docs' --json",
+            "command": f"{repoctl_command_prefix()} task show {task_id} --section 'Context Docs' --json",
             "kind": "context_doc_review",
             "source": "data.resume_guidance.handoff.context_doc_changes",
         })
@@ -661,35 +661,35 @@ def _task_next_actions(problems: list[Any], data: dict[str, Any]) -> list[dict[s
         elif code in {"actual_changes_outside_chosen", "task_chosen_scope_drift"}:
             if _string_list(inputs.get("unchosen_actual_paths")):
                 add({"label": "Review repository changes outside the active Chosen scope", "kind": NextActionKind.TASK_SCOPE_REVIEW, "source": "data.action_inputs.unchosen_actual_paths", "choices": [TaskScopeResolution.ADD_TO_CHOSEN, TaskScopeResolution.REVERT_CHANGE, TaskScopeResolution.MOVE_TO_FOLLOW_UP], "target_ref": "data.action_inputs.unchosen_actual_paths"})
-            add({"label": "Inspect task repo changes", "command": f"./scripts/repoctl task show {task_id} --summary --json"})
+            add({"label": "Inspect task repo changes", "command": f"{repoctl_command_prefix()} task show {task_id} --summary --json"})
         elif code == "baseline_conflict":
             if _string_list(inputs.get("baseline_conflicts")):
                 add({"label": "Preview baseline ownership resolutions", "kind": NextActionKind.BASELINE_OWNERSHIP_RESOLUTION, "source": "data.action_inputs.baseline_conflicts", "choices": list(BaselineOwnership), "target_ref": "data.action_inputs.baseline_conflicts"})
-            add({"label": "Inspect task repo changes", "command": f"./scripts/repoctl task show {task_id} --summary --json"})
+            add({"label": "Inspect task repo changes", "command": f"{repoctl_command_prefix()} task show {task_id} --summary --json"})
         elif code == "workspace_baseline_conflict":
             if _string_list(inputs.get("baseline_conflicts")):
                 add({"label": "Restore task-start product state or move ownership to a repo-scoped child task", "kind": NextActionKind.TASK_SCOPE_REVIEW, "source": "data.action_inputs.baseline_conflicts", "choices": [WorkspaceBaselineResolution.RESTORE_TASK_START, WorkspaceBaselineResolution.MOVE_TO_REPO_CHILD], "target_ref": "data.action_inputs.baseline_conflicts"})
-            add({"label": "Inspect workspace task repository state", "command": f"./scripts/repoctl task show {task_id} --summary --json"})
+            add({"label": "Inspect workspace task repository state", "command": f"{repoctl_command_prefix()} task show {task_id} --summary --json"})
         elif code == "repo_history_rewritten":
             repo_path = repository_path or (path if path == "repos" or path.startswith("repos/") else "repos")
             add({"label": "Inspect repository history before creating a fresh task baseline", "command": f"git -C {shlex.quote(repo_path)} log --oneline --decorate -20"})
         elif code in {"task_handoff_unbound", "task_handoff_stale", "task_resume_binding_invalid"}:
             if not generated_handoff:
-                add({"label": "Bind the reviewed Handoff to the current task and repository inputs", "command": f"./scripts/repoctl task handoff bind {task_id} --json", "kind": NextActionKind.TASK_HANDOFF_BIND, "source": "data.resume_guidance.handoff.status"})
+                add({"label": "Bind the reviewed Handoff to the current task and repository inputs", "command": f"{repoctl_command_prefix()} task handoff bind {task_id} --json", "kind": NextActionKind.TASK_HANDOFF_BIND, "source": "data.resume_guidance.handoff.status"})
         elif code == "task_handoff_generated_template":
             add({"label": "Replace the generated Handoff with task-specific restart instructions", "path": path})
         elif code == "repo_head_changed_since_start":
-            add({"label": "Preflight committed range", "command": f"./scripts/repoctl task doctor {task_id} --use-committed-diff --json"})
-            add({"label": "Finish using recorded start-to-HEAD diff", "command": f"./scripts/repoctl task finish {task_id} --use-committed-diff --json"})
+            add({"label": "Preflight committed range", "command": f"{repoctl_command_prefix()} task doctor {task_id} --use-committed-diff --json"})
+            add({"label": "Finish using recorded start-to-HEAD diff", "command": f"{repoctl_command_prefix()} task finish {task_id} --use-committed-diff --json"})
         elif code == "repo_changes_on_cancel":
             repo_path = repository_path or "repos"
             add({"label": f"Revert or finish {repo_path} changes before canceling", "command": f"git -C {shlex.quote(repo_path)} status --short"})
         elif code == "task_resume_observation_unavailable":
-            add({"label": "Inspect current task and repository state", "command": f"./scripts/repoctl task show {task_id} --summary --json"})
+            add({"label": "Inspect current task and repository state", "command": f"{repoctl_command_prefix()} task show {task_id} --summary --json"})
         elif code == "task_already_blocked":
-            add({"label": "Inspect the existing blocker before resuming or canceling", "command": f"./scripts/repoctl task show {task_id} --summary --json"})
+            add({"label": "Inspect the existing blocker before resuming or canceling", "command": f"{repoctl_command_prefix()} task show {task_id} --summary --json"})
         elif code == "task_not_live":
-            add({"label": "Inspect the terminal or archived task", "command": f"./scripts/repoctl task show {task_id} --summary --json"})
+            add({"label": "Inspect the terminal or archived task", "command": f"{repoctl_command_prefix()} task show {task_id} --summary --json"})
     return actions
 
 def _repoctl_release_field_gates(root: Path, *, repo_id: str = "main") -> list[dict[str, Any]]:
@@ -706,37 +706,37 @@ def _repoctl_release_field_gates(root: Path, *, repo_id: str = "main") -> list[d
             }
         )
 
-    add("workspace_check", "Check workspace lifecycle", command="./scripts/repoctl check --json")
-    add("repository_check", "Check repository registry", command="./scripts/repoctl repo check --json")
+    add("workspace_check", "Check workspace lifecycle", command=f"{repoctl_command_prefix()} check --json")
+    add("repository_check", "Check repository registry", command=f"{repoctl_command_prefix()} repo check --json")
     add(
         "knowledge_records_check",
         "Check Knowledge",
-        command=f"./scripts/repoctl knowledge check --repo-id {repo_id} --json",
+        command=f"{repoctl_command_prefix()} knowledge check --repo-id {repo_id} --json",
     )
     if _fixture_has_repository(root / "tests/fixtures/context-benchmark", repo_id):
         add(
             "graph_search_retrieval_fixture",
             "Materialize Graph search retrieval benchmark corpus",
-            command=f"./scripts/repoctl field-gate run repoctl-release --repo-id {repo_id} --json",
+            command=f"{repoctl_command_prefix()} field-gate run repoctl-release --repo-id {repo_id} --json",
             requires=["tests/fixtures/context-benchmark/corpus.json"],
         )
         add(
             "graph_search_retrieval",
             "Run Graph search retrieval benchmark gate",
-            command=f"./scripts/repoctl field-gate run repoctl-release --repo-id {repo_id} --json",
+            command=f"{repoctl_command_prefix()} field-gate run repoctl-release --repo-id {repo_id} --json",
             requires=["tests/fixtures/context-benchmark/questions.jsonl", "tests/fixtures/context-benchmark/expected-sources.json"],
         )
     if _has_configured_repositories(root, {"web", "api"}) and (root / "tests/fixtures/context-benchmark-multirepo/corpus.json").exists():
         add(
             "graph_search_multirepo_fixture",
             "Materialize multi-repo Graph search retrieval benchmark corpus",
-            command=f"./scripts/repoctl field-gate run repoctl-release --repo-id {repo_id} --json",
+            command=f"{repoctl_command_prefix()} field-gate run repoctl-release --repo-id {repo_id} --json",
             requires=["tests/fixtures/context-benchmark-multirepo/corpus.json"],
         )
         add(
             "graph_search_multirepo_isolation",
             "Run multi-repo isolation benchmark gate",
-            command=f"./scripts/repoctl field-gate run repoctl-release --repo-id {repo_id} --json",
+            command=f"{repoctl_command_prefix()} field-gate run repoctl-release --repo-id {repo_id} --json",
             requires=["tests/fixtures/context-benchmark-multirepo/questions.jsonl", "tests/fixtures/context-benchmark-multirepo/expected-sources.json"],
         )
     return gates
@@ -1761,7 +1761,7 @@ def _check_payload(
         "details_included": full,
         "gate_count": len(release_gates),
         "mutating_gate_count": sum(1 for gate in release_gates if gate.get("mutates_workspace")),
-        "run_command": "./scripts/repoctl field-gate run repoctl-release --repo-id main --json",
+        "run_command": f"{repoctl_command_prefix()} field-gate run repoctl-release --repo-id main --json",
     }
     if full:
         release_gate_data["gates"] = release_gates
@@ -1802,7 +1802,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             _locked_payload, _locked_problems, live_paths = _check_payload(root, include_archived_warnings=args.include_archived_warnings, full=args.full)
             board_path = root / "docs/BOARD.md"
             board_text = board_path.read_text(encoding="utf-8")
-            fixed = render_board(board_text, live_paths)
+            fixed = render_board(board_text, live_paths, repair=True)
             if fixed != board_text:
                 atomic_write(board_path, fixed)
         payload, problems, _ = _check_payload(
@@ -1822,7 +1822,7 @@ def cmd_check(args: argparse.Namespace) -> int:
                 location = f" {problem.path}" if problem.path else ""
                 print(f"[{problem.severity}] {problem.code}{location}: {problem.message}")
         if payload["data"]["board"]["stale"]:
-            print("BOARD is stale. Run: repoctl check --fix-board")
+            print(f"BOARD is stale. Run: {repoctl_command_prefix()} check --fix-board")
     return 1 if _has_errors(problems) else 0
 
 
@@ -1918,7 +1918,7 @@ def cmd_repo_list(args: argparse.Namespace) -> int:
     next_actions = [
         {
             "label": f"Adopt detected repository as {candidate.suggested_id}",
-            "command": f"./scripts/repoctl repo adopt {shlex.quote(candidate.display_path)} --id {shlex.quote(candidate.suggested_id)} --json",
+            "command": f"{repoctl_command_prefix()} repo adopt {shlex.quote(candidate.display_path)} --id {shlex.quote(candidate.suggested_id)} --json",
         }
         for candidate in layout.candidates
         if candidate.validation_status == "valid"
@@ -2027,7 +2027,7 @@ def cmd_task_list(args: argparse.Namespace) -> int:
         for task in payload["data"]["tasks"]:
             print(f"{task['id']} [{task['area'] or 'unspecified'}] {task['title']} {task['status']} {task['path']}")
         if payload["data"]["board"]["stale"]:
-            print("BOARD is stale. Run: repoctl check --fix-board")
+            print(f"BOARD is stale. Run: {repoctl_command_prefix()} check --fix-board")
     return 1 if _has_errors(problems) else 0
 
 
@@ -2070,7 +2070,7 @@ def build_task_resume_projection(
             "problems": [],
             "warnings": [],
             "next_actions": [
-                {"label": "Review deferred backlog", "command": "./scripts/repoctl backlog list --json"},
+                {"label": "Review deferred backlog", "command": f"{repoctl_command_prefix()} backlog list --json"},
                 {"label": "Open the Board", "path": "docs/BOARD.md"},
             ],
         }
@@ -2089,7 +2089,7 @@ def build_task_resume_projection(
             "next_actions": [
                 {
                     "label": f"Resume live task {task.id}",
-                    "command": f"./scripts/repoctl task resume {task.id} --json",
+                    "command": f"{repoctl_command_prefix()} task resume {task.id} --json",
                 }
                 for task in selection.candidates
             ],
@@ -2132,11 +2132,11 @@ def build_task_resume_projection(
         "problem_count": len(health.problems),
         "problem_summary": _task_health_problem_summary(health.problems),
         "details_included": full,
-        "details_command": f"./scripts/repoctl task doctor {task.id} --json",
+        "details_command": f"{repoctl_command_prefix()} task doctor {task.id} --json",
         "full_command": (
-            f"./scripts/repoctl task resume {task.id} --full --json"
+            f"{repoctl_command_prefix()} task resume {task.id} --full --json"
             if selected_task is not None
-            else "./scripts/repoctl task resume --full --json"
+            else f"{repoctl_command_prefix()} task resume --full --json"
         ),
     }
     guidance = {
@@ -2171,14 +2171,14 @@ def build_task_resume_projection(
             "chosen_files": chosen,
             "chosen_file_count": chosen_count,
             "chosen_files_truncated": chosen_truncated,
-            "details_command": f"./scripts/repoctl task show {task.id} --section Discovery --json",
+            "details_command": f"{repoctl_command_prefix()} task show {task.id} --section Discovery --json",
         }
         if resume_delta is not None:
             guidance["task_context"]["repository_changes"] = _repo_change_summary(resume_delta, compact=not full)
         guidance["handoff_source"] = {
             "path": task.rel_path,
             "section": "Handoff",
-            "command": f"./scripts/repoctl task show {task.id} --section Handoff --json",
+            "command": f"{repoctl_command_prefix()} task show {task.id} --section Handoff --json",
         }
         guidance["handoff_interpretation"] = (
             "The four current fields are restart instructions only when status and health are current. "
@@ -2248,7 +2248,7 @@ def cmd_task_resume(args: argparse.Namespace) -> int:
         else:
             print(f"task resume: {selection['status']} live_tasks={selection['live_task_count']}")
             for candidate in payload["data"]["candidates"]:
-                command = f"./scripts/repoctl task resume {candidate['id']} --json"
+                command = f"{repoctl_command_prefix()} task resume {candidate['id']} --json"
                 print(f"{candidate['id']} [{candidate['area'] or 'unspecified'}] {candidate['title']} {candidate['status']} {candidate['path']} resume={command}")
         for warning in payload["warnings"]:
             if warning["code"] == "task_chosen_overlap":
@@ -2633,7 +2633,7 @@ def cmd_task_discovery_add(args: argparse.Namespace) -> int:
         next_actions.append(
             {
                 "label": "Check finish readiness",
-                "command": f"./scripts/repoctl task doctor {task_id} --json",
+                "command": f"{repoctl_command_prefix()} task doctor {task_id} --json",
             }
         )
     payload = {
@@ -3588,7 +3588,7 @@ def cmd_task_start(args: argparse.Namespace) -> int:
             next_actions,
             {
                 "label": "Bind the reviewed Handoff before pausing or transferring the task",
-                "command": f"./scripts/repoctl task handoff bind {task_id} --json",
+                "command": f"{repoctl_command_prefix()} task handoff bind {task_id} --json",
                 "kind": NextActionKind.TASK_HANDOFF_BIND.value,
                 "source": "data.resume_guidance.handoff.status",
             },
@@ -4383,7 +4383,7 @@ def cmd_task_block(args: argparse.Namespace) -> int:
         "next_actions": [
             {
                 "label": "Check task readiness after resolving the blocker",
-                "command": f"./scripts/repoctl task doctor {task_id} --json",
+                "command": f"{repoctl_command_prefix()} task doctor {task_id} --json",
             }
         ],
     }
@@ -4761,14 +4761,14 @@ def _graph_candidate_actions(result: dict[str, Any] | None, *, repo_id: str) -> 
         repository_path = workspace_path[: -len(path)].rstrip("/") if workspace_path.endswith(path) else ""
         selector = workspace_path if repository_path and path.startswith(f"{repository_path}/") and path[len(repository_path) + 1 :] in candidate_paths else path
         if query_type in {"file", "impact_file"}:
-            command = f"./scripts/repoctl graph query --repo-id {shlex.quote(repo_id)} {flag} {shlex.quote(selector)}"
+            command = f"{repoctl_command_prefix()} graph query --repo-id {shlex.quote(repo_id)} {flag} {shlex.quote(selector)}"
             if query_type == "impact_file" and query.get("depth"):
                 command += f" --depth {shlex.quote(str(query['depth']))}"
         else:
             symbol = str(query.get("symbol") or "")
             if not symbol:
                 continue
-            command = f"./scripts/repoctl graph query --repo-id {shlex.quote(repo_id)} {flag} {shlex.quote(symbol)} --in-file {shlex.quote(selector)}"
+            command = f"{repoctl_command_prefix()} graph query --repo-id {shlex.quote(repo_id)} {flag} {shlex.quote(symbol)} --in-file {shlex.quote(selector)}"
             if query_type == "impact_symbol" and query.get("depth"):
                 command += f" --depth {shlex.quote(str(query['depth']))}"
         actions.append(
@@ -4786,7 +4786,7 @@ def _graph_candidate_actions(result: dict[str, Any] | None, *, repo_id: str) -> 
         path = str(match.get("path") or "")
         if not selector:
             continue
-        command = f"./scripts/repoctl graph query --repo-id {shlex.quote(repo_id)} {flag} {shlex.quote(selector)}"
+        command = f"{repoctl_command_prefix()} graph query --repo-id {shlex.quote(repo_id)} {flag} {shlex.quote(selector)}"
         if path:
             command += f" --in-file {shlex.quote(path)}"
         actions.append({"label": f"Replay Graph query for {selector}", "command": f"{command} --json"})
@@ -4838,7 +4838,7 @@ def cmd_graph_workflow(args: argparse.Namespace) -> int:
             *[problem.to_dict() for problem in freshness_problems if problem.severity == "warning"],
             *[{"code": "graph_workflow_partial", "message": message} for message in result.get("warnings", [])],
         ],
-        "next_actions": ([{"label": "Refresh Graph relations", "command": f"./scripts/repoctl graph build --repo-id {target.id} --json"}]
+        "next_actions": ([{"label": "Refresh Graph relations", "command": f"{repoctl_command_prefix()} graph build --repo-id {target.id} --json"}]
                          if freshness.get("status") != "current" else []),
     }
     if args.json:
@@ -5701,7 +5701,7 @@ def cmd_graph_search(args: argparse.Namespace) -> int:
         selected = payload["data"].get("task")
         if selected and args.repo_id and selected.get("repo_id") != args.repo_id:
             raise RepoctlError("resume task belongs to a different repository; use its recorded repository selection", code="task_repo_mismatch", path=selected["path"])
-        command = "./scripts/repoctl task resume" + (f" {selected['id']}" if selected else "") + " --json"
+        command = f"{repoctl_command_prefix()} task resume" + (f" {selected['id']}" if selected else "") + " --json"
         payload["command"] = "graph.search"
         payload["data"] = {
             "result": None,
@@ -6129,7 +6129,7 @@ def cmd_upgrade_status(args: argparse.Namespace) -> int:
     data = {
         **_version_data(root),
         **status_data,
-        "next_command": "./scripts/repoctl upgrade plan --help",
+        "next_command": f"{repoctl_command_prefix()} upgrade plan --help",
     }
     payload = {
         "ok": not problems,
@@ -6187,13 +6187,13 @@ def _knowledge_artifact_postflight_action(*, repo_id: str, problem: Problem) -> 
         return {
             "kind": "knowledge_record_manual_review",
             "repo_id": repo_id,
-            "command": f"./scripts/repoctl knowledge show {artifact_id} {scope_arg} --json",
+            "command": f"{repoctl_command_prefix()} knowledge show {artifact_id} {scope_arg} --json",
         }
     if problem.code == "knowledge_record_migration_required":
         return {
             "kind": "knowledge_record_migration",
             "repo_id": repo_id,
-            "command": "./scripts/repoctl knowledge add --help",
+            "command": f"{repoctl_command_prefix()} knowledge add --help",
         }
     return None
 
@@ -6285,7 +6285,7 @@ def _upgrade_postflight(root: Path) -> tuple[dict[str, Any], list[Problem]]:
             {
                 "kind": "history_rebuild",
                 "repo_id": "",
-                "command": "./scripts/repoctl history rebuild --workspace --json",
+                "command": f"{repoctl_command_prefix()} history rebuild --workspace --json",
             }
         )
     evidence_targets = list(layout.targets)
@@ -6416,13 +6416,13 @@ def _upgrade_postflight(root: Path) -> tuple[dict[str, Any], list[Problem]]:
             graph_recovery = {
                 "kind": "graph_rebuild",
                 "repo_id": target.id,
-                "command": f"./scripts/repoctl graph build {scope_arg} --rebuild --json",
+                "command": f"{repoctl_command_prefix()} graph build {scope_arg} --rebuild --json",
             }
         elif str(freshness.get("status") or "") == "stale":
             graph_recovery = {
                 "kind": "graph_refresh",
                 "repo_id": target.id,
-                "command": f"./scripts/repoctl graph build {scope_arg} --json",
+                "command": f"{repoctl_command_prefix()} graph build {scope_arg} --json",
             }
         if _has_errors(metadata_problems):
             metadata_codes = {problem.code for problem in metadata_problems}
@@ -6431,9 +6431,9 @@ def _upgrade_postflight(root: Path) -> tuple[dict[str, Any], list[Problem]]:
                     "kind": "metadata_repair",
                     "repo_id": target.id,
                     "command": (
-                        f"./scripts/repoctl meta init {scope_arg} --json"
+                        f"{repoctl_command_prefix()} meta init {scope_arg} --json"
                         if "missing_repometa_policy" in metadata_codes
-                        else f"./scripts/repoctl meta check {scope_arg} --json"
+                        else f"{repoctl_command_prefix()} meta check {scope_arg} --json"
                     ),
                 }
             )
@@ -6442,28 +6442,28 @@ def _upgrade_postflight(root: Path) -> tuple[dict[str, Any], list[Problem]]:
                 {
                     "kind": "history_rebuild",
                     "repo_id": target.id,
-                    "command": f"./scripts/repoctl history rebuild {scope_arg} --json",
+                    "command": f"{repoctl_command_prefix()} history rebuild {scope_arg} --json",
                 }
             )
             if graph_recovery is None and graph_status == "materialized":
                 graph_recovery = {
                     "kind": "graph_refresh",
                     "repo_id": target.id,
-                    "command": f"./scripts/repoctl graph build {scope_arg} --json",
+                    "command": f"{repoctl_command_prefix()} graph build {scope_arg} --json",
                 }
         if _has_errors(projection_problems):
             maintenance_actions.append(
                 {
                     "kind": "knowledge_rebuild",
                     "repo_id": target.id,
-                    "command": f"./scripts/repoctl knowledge rebuild {scope_arg} --json",
+                    "command": f"{repoctl_command_prefix()} knowledge rebuild {scope_arg} --json",
                 }
             )
             if graph_recovery is None and graph_status == "materialized":
                 graph_recovery = {
                     "kind": "graph_refresh",
                     "repo_id": target.id,
-                    "command": f"./scripts/repoctl graph build {scope_arg} --json",
+                    "command": f"{repoctl_command_prefix()} graph build {scope_arg} --json",
                 }
         if graph_recovery is not None:
             maintenance_actions.append(graph_recovery)
@@ -7218,7 +7218,7 @@ def _run_cli(parser: argparse.ArgumentParser, raw_argv: list[str]) -> int:
         observe_problem("argparse_error")
         if json_requested:
             command = error.command
-            help_command = "./scripts/repoctl" + (f" {command.replace('.', ' ')}" if command != "repoctl" else "") + " --help"
+            help_command = repoctl_command_prefix() + (f" {command.replace('.', ' ')}" if command != "repoctl" else "") + " --help"
             _json({"ok": False, "command": command, "data": {}, "problems": [{"severity": "error", "code": "argparse_error", "message": str(error)}], "warnings": [], "next_actions": [{"label": "Show command help", "command": help_command}]})
         else:
             print(f"repoctl: {error}", file=sys.stderr)

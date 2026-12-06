@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .io import repoctl_command_prefix
+
 SCHEMA = "repoctl.task.history-presentation"
 SCHEMA_VERSION = 1
 TASK_ID = re.compile(r"T-[0-9]{14}Z\Z")
@@ -508,7 +510,7 @@ def migrate_completion_receipts(
     applied = [row for row in records if row["status"] == "applied"]
     repo_ids = sorted({row["repo_id"] for row in applied if isinstance(row.get("repo_id"), str)})
     rebuild_commands = [
-        "./scripts/repoctl history rebuild "
+        f"{repoctl_command_prefix()} history rebuild "
         + (f"--repo-id {repo_id}" if repo_id else "--workspace") + " --json"
         for repo_id in repo_ids
     ]

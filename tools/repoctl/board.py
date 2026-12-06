@@ -65,10 +65,27 @@ def check_board(root: Path, board_paths: list[str], tasks: list[Task], board_tex
     return problems
 
 
-def render_board(board_text: str, live_paths: list[str]) -> str:
+def render_board(board_text: str, live_paths: list[str], *, repair: bool = False) -> str:
     section = find_section(board_text, "Board")
-    body = "".join(f"- {path}\n" for path in sorted(live_paths))
-    return board_text[: section.body_start] + "\n" + body + board_text[section.end :]
+    pending = set(live_paths)
+    kept = []
+    for line in board_text[section.body_start:section.end].splitlines(keepends=True):
+        match = BOARD_ITEM_RE.fullmatch(line.strip())
+        if match:
+            path = match.group(1)
+            if repair or path not in pending:
+                continue
+            pending.remove(path)
+        elif repair and line.lstrip().startswith("-"):
+            continue
+        kept.append(line)
+
+    body = "".join(kept)
+    if pending:
+        if not body.endswith("\n"):
+            body += "\n"
+        body += "".join(f"- {path}\n" for path in sorted(pending))
+    return board_text[:section.body_start] + body + board_text[section.end:]
 
 
 def _backlog_id(raw: str) -> str:
