@@ -12,7 +12,7 @@ from .repositories import RepoTarget
 
 
 PYTHON_PROVIDER_LANGUAGES = frozenset({"python"})
-PYTHON_PROVIDER_INPUT_VERSION = 20
+PYTHON_PROVIDER_INPUT_VERSION = 21
 
 
 @dataclass(frozen=True)
@@ -105,6 +105,14 @@ def _anchor_for(path: str, node: ast.AST) -> SourceAnchor:
     )
 
 
+def _visit_argument_defaults(visitor: ast.NodeVisitor, arguments: ast.arguments) -> None:
+    for default in arguments.defaults:
+        visitor.visit(default)
+    for default in arguments.kw_defaults:
+        if default is not None:
+            visitor.visit(default)
+
+
 class _ScopeBindingCollector(ast.NodeVisitor):
     def __init__(self) -> None:
         self.definitions: list[tuple[ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef, bool]] = []
@@ -167,7 +175,7 @@ class _ScopeBindingCollector(ast.NodeVisitor):
         self._visit_conditional_suite(node)
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
-        self._visit_argument_defaults(node.args)
+        _visit_argument_defaults(self, node.args)
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
         self._visit_comprehension_binding_effects(node.generators, [node.elt])
@@ -184,14 +192,7 @@ class _ScopeBindingCollector(ast.NodeVisitor):
     def _visit_function_definition_expressions(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for decorator in node.decorator_list:
             self.visit(decorator)
-        self._visit_argument_defaults(node.args)
-
-    def _visit_argument_defaults(self, arguments: ast.arguments) -> None:
-        for default in arguments.defaults:
-            self.visit(default)
-        for default in arguments.kw_defaults:
-            if default is not None:
-                self.visit(default)
+        _visit_argument_defaults(self, node.args)
 
     def _visit_comprehension_binding_effects(
         self,
@@ -264,7 +265,7 @@ class _ScopeBindingCollector(ast.NodeVisitor):
                     _node_position(node.value),
                 )
             )
-        else:
+        elif node.value is not None or not isinstance(node.target, ast.Name):
             self.visit(node.target)
         if node.value is not None:
             self.visit(node.value)
@@ -671,7 +672,7 @@ class _CurrentScopeCallVisitor(ast.NodeVisitor):
             self.visit(keyword.value)
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
-        self._visit_argument_defaults(node.args)
+        _visit_argument_defaults(self, node.args)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         # Local annotations are not evaluated when the function runs.
@@ -698,7 +699,7 @@ class _CurrentScopeCallVisitor(ast.NodeVisitor):
     def _visit_function_definition_expressions(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for decorator in node.decorator_list:
             self._visit_decorator(decorator)
-        self._visit_argument_defaults(node.args)
+        _visit_argument_defaults(self, node.args)
 
     def _visit_decorator(self, decorator: ast.expr) -> None:
         self.visit(decorator)
@@ -715,13 +716,6 @@ class _CurrentScopeCallVisitor(ast.NodeVisitor):
                 skip_current_scope=self._class_scope and self._comprehension_depth > 0,
             )
         )
-
-    def _visit_argument_defaults(self, arguments: ast.arguments) -> None:
-        for default in arguments.defaults:
-            self.visit(default)
-        for default in arguments.kw_defaults:
-            if default is not None:
-                self.visit(default)
 
     def _visit_comprehension(self, generators: list[ast.comprehension], values: list[ast.AST]) -> None:
         if not generators:
