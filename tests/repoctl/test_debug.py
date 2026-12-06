@@ -31,6 +31,7 @@ def test_debug_uses_the_selected_workspace_without_logging_argument_values(tmp_p
     _, created = call("task", "create", "private handoff title", "--start", "--slug", "sample")
     assert call("task", "resume", created["data"]["task_id"])[0] == 0
     resumed = json.loads(journal.read_bytes().splitlines()[-1])
+    assert resumed["target"]["task_id"] == created["data"]["task_id"]
     assert resumed["result"]["references"] == [{"path": created["data"]["path"]}]
     assert "private" not in journal.read_text()
     with journal.open("a") as out:
