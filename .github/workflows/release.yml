@@ -1,7 +1,7 @@
 name: repoctl release
 on:
   push:
-    tags: [v0.16.3]
+    tags: ['v0.16.*']
   workflow_dispatch:
 permissions:
   contents: write
@@ -32,6 +32,8 @@ jobs:
         run: uv run --locked --extra structural pytest -q
       - name: Verify workspace contracts
         run: |
+          python3 -m compileall -q tools/repoctl
+          ./scripts/repoctl --help > /dev/null
           test "$(./scripts/repoctl --version)" = "0.16.3"
           python3 - <<'PY'
           import json, pathlib, tomllib
@@ -39,7 +41,7 @@ jobs:
           assert version == "0.16.3"
           assert json.loads(pathlib.Path("repoctl-upgrade-manifest.json").read_text())["version"] == version
           assert json.loads(pathlib.Path("ARTIFACT-MANIFEST.json").read_text())["package_version"] == version
-          for path in ("AGENTS.md", "docs/BOARD.md", "docs/PRD.md", "docs/tasks/TEMPLATE.md"):
+          for path in ("AGENTS.md", "docs/BOARD.md", "docs/PRD.md", "docs/tasks/TEMPLATE.md", "docs/tasks/PARENT_TEMPLATE.md"):
               assert not pathlib.Path(path).exists()
           PY
       - name: Verify reproducible asset
