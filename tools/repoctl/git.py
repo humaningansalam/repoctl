@@ -11,19 +11,11 @@ from pathlib import Path
 from typing import Any, TypeAlias
 
 from .repositories import RepoTarget, default_repo_target
+from .repository_git import GIT_COMMAND_FAILED_CODE, RepoGitState, observe_repo_git_state
 from .io import RepoctlError
 
 
 ChangedEntry: TypeAlias = tuple[str, str, str]
-
-
-@dataclass(frozen=True)
-class RepoGitState:
-    available: bool
-    reason: str = ""
-    repo_id: str = ""
-    repo_path: str = ""
-    problem_code: str = ""
 
 
 class GitNameStatusProblem(StrEnum):
@@ -64,22 +56,16 @@ def repo_git_state(root: Path, target: RepoTarget | None = None) -> RepoGitState
         return RepoGitState(False, str(exc))
     if selected is None:
         return RepoGitState(False, "product repository directory is missing")
-    repo = selected.root_path
-    if not (repo / ".git").exists():
-        return RepoGitState(False, f"{selected.display_path}/ is not an independent git repository", selected.id, selected.display_path)
-    try:
-        result = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=repo, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
-    except OSError as exc:
-        return RepoGitState(False, str(exc), selected.id, selected.display_path, GitObservationProblem.COMMAND_FAILED.value)
-    if result.returncode != 0:
-        return RepoGitState(False, f"{selected.display_path}/ git metadata is not usable", selected.id, selected.display_path)
-    try:
-        top = Path(result.stdout.strip()).resolve()
-        if top != repo.resolve():
-            return RepoGitState(False, f"{selected.display_path}/ git resolves outside repository root", selected.id, selected.display_path)
-    except OSError:
-        return RepoGitState(False, f"{selected.display_path}/ git root cannot be resolved", selected.id, selected.display_path)
-    return RepoGitState(True, repo_id=selected.id, repo_path=selected.display_path)
+    state = observe_repo_git_state(selected)
+    if state.problem_code == GIT_COMMAND_FAILED_CODE:
+        return RepoGitState(
+            state.available,
+            state.reason,
+            state.repo_id,
+            state.repo_path,
+            GitObservationProblem.COMMAND_FAILED.value,
+        )
+    return state
 
 
 def normalize_repo_path(path: str | Path) -> str:

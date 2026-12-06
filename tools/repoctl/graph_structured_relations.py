@@ -2082,7 +2082,10 @@ def _sql_signature_comparison(
         return None
     if len(left) != len(right):
         return False
-    comparisons = tuple(_sql_type_comparison(a, b) for a, b in zip(left, right, strict=True))
+    comparisons = tuple(
+        _sql_type_comparison(left_type, right_type)
+        for left_type, right_type in zip(left, right, strict=True)
+    )
     if False in comparisons:
         return False
     return None if None in comparisons else True

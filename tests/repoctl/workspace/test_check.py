@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.repoctl.task_lifecycle_helpers import add_task, init_repo, task_text, write_workspace
+from tests.repoctl.task_lifecycle_helpers import add_task, task_text, write_workspace
 from tools.repoctl import cli, io
 from tools.repoctl.io import RepoctlError
 from tools.repoctl.markdown import parse_frontmatter
