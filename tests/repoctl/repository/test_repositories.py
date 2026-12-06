@@ -95,12 +95,36 @@ def test_bulk_adoption_pins_the_direct_repository_as_main(tmp_path: Path, explic
     assert adopt_repositories(tmp_path, all_candidates=True) == layout
 
 
+@pytest.mark.parametrize("explicit_settings", [False, True])
+def test_direct_checkout_discovers_independent_children_before_adoption(
+    tmp_path: Path, explicit_settings: bool,
+) -> None:
+    direct = tmp_path / "repos"
+    init_repo(direct)
+    (direct / "app.py").write_text("answer = 42\n")
+    commit_all(direct)
+    subprocess.run(["git", "worktree", "add", "--detach", str(direct / "feature"), "HEAD"],
+                   cwd=direct, check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(direct), str(direct / "library")], check=True)
+    if explicit_settings:
+        write_settings(tmp_path, {"repositories": []})
+
+    layout = repo_layout(tmp_path)
+    expected_candidates = ["repos", "repos/library"] if explicit_settings else ["repos/library"]
+    assert [candidate.display_path for candidate in layout.candidates] == expected_candidates
+    layout = adopt_repositories(tmp_path, all_candidates=True)
+    assert [(target.id, target.display_path) for target in layout.targets] == [
+        ("main", "repos"), ("library", "repos/library")
+    ]
+    assert not layout.candidates
+    assert adopt_repositories(tmp_path, all_candidates=True) == layout
+
+
 def test_registered_repository_excludes_its_worktrees_but_not_clones(tmp_path: Path) -> None:
     source = tmp_path / "repos/main"
     init_repo(source)
     (source / "app.py").write_text("answer = 42\n")
     commit_all(source)
-    adopt_repositories(tmp_path, path="repos/main", repo_id="main")
     worktree = tmp_path / "repos/feature"
     clone = tmp_path / "repos/clone"
     subprocess.run(
@@ -116,6 +140,8 @@ def test_registered_repository_excludes_its_worktrees_but_not_clones(tmp_path: P
     (worktree / "worktree_only.py").write_text("feature = True\n")
     (clone / "clone_only.py").write_text("independent = True\n")
 
+    assert [r.display_path for r in repo_layout(tmp_path).candidates] == ["repos/clone", "repos/main"]
+    adopt_repositories(tmp_path, path="repos/main", repo_id="main")
     layout = repo_layout(tmp_path)
 
     assert [(target.id, target.display_path) for target in layout.targets] == [
@@ -126,6 +152,46 @@ def test_registered_repository_excludes_its_worktrees_but_not_clones(tmp_path: P
     assert not problems
     assert data["repository"]["path"] == "repos/main"
     assert {file.path for file in files} == {"app.py"}
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_adoption_preserves_settings_edited_during_discovery(tmp_path: Path, monkeypatch, existing: bool) -> None:
+    from tools.repoctl import repositories
+
+    init_repo(tmp_path / "repos/app")
+    settings = tmp_path / "docs/repoctl.json"
+    settings.parent.mkdir()
+    if existing:
+        settings.write_bytes(b'{"repositories":[]}\r\n')
+    edited = b'{"repositories":[],"project_note":"from editor"}\r\n'
+    discover = repositories._discover_git_roots
+
+    def edit_then_discover(root: Path) -> list[str]:
+        settings.write_bytes(edited)
+        return discover(root)
+
+    monkeypatch.setattr(repositories, "_discover_git_roots", edit_then_discover)
+    with pytest.raises(RepoctlError) as exc:
+        adopt_repositories(tmp_path, path="repos/app")
+    assert exc.value.code == ("workspace_settings_changed" if existing else "destination_exists")
+    assert settings.read_bytes() == edited
+
+
+def test_linked_checkouts_remain_selectable_when_the_primary_is_outside_the_workspace(tmp_path: Path) -> None:
+    primary = tmp_path / "source"
+    workspace = tmp_path / "workspace"
+    init_repo(primary)
+    (primary / "app.py").write_text("answer = 42\n")
+    commit_all(primary)
+    (workspace / "repos").mkdir(parents=True)
+    expected = []
+    for name in ("first", "second"):
+        rel = f"repos/{name}"
+        subprocess.run(["git", "worktree", "add", "--detach", str(workspace / rel), "HEAD"],
+                       cwd=primary, check=True, capture_output=True)
+        expected.append(rel)
+        assert [candidate.display_path for candidate in repo_layout(workspace).candidates] == expected
+    assert not adopt_repositories(workspace, path="repos/second", repo_id="product").candidates
 
 
 def test_explicit_paths_do_not_require_a_repos_directory(tmp_path: Path) -> None:

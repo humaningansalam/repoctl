@@ -8,7 +8,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from .io import RepoctlError, atomic_write
+from .io import RepoctlError, publish_text
 from .repository_git import observe_repo_git_state
 
 
@@ -239,42 +239,47 @@ def _default_repository_id(rel: str) -> str:
     return "main" if rel in {".", "repos"} else rel.rsplit("/", 1)[-1]
 
 
-def _candidates_for_discovered(root: Path, discovered: list[str]) -> tuple[RepoCandidate, ...]:
-    candidates: list[RepoCandidate] = []
-    for rel in discovered:
+def _repository_candidates(root: Path, discovered: list[str], targets: tuple[RepoTarget, ...]) -> tuple[RepoCandidate, ...]:
+    selected_paths = {target.display_path for target in targets}
+    unbound = [rel for rel in discovered if rel not in selected_paths]
+    if not unbound:
+        return ()
+    selected_git_dirs = {
+        common_dir
+        for target in targets
+        if (target.root_path / ".git").exists()
+        and (common_dir := _git_path(target.root_path, "--git-common-dir")) is not None
+    }
+    checkouts: list[tuple[str, Path | None, bool]] = []
+    for rel in unbound:
         path = root / rel
-        top = _git_path(path, "--show-toplevel")
-        candidates.append(RepoCandidate(rel, _default_repository_id(rel), top.as_posix() if top else ""))
-    return tuple(candidates)
+        common_dir = _git_path(path, "--git-common-dir")
+        if common_dir not in selected_git_dirs:
+            # Linked worktrees have their own git directory inside the shared one.
+            primary = common_dir is not None and _git_path(path, "--git-dir") == common_dir
+            checkouts.append((rel, common_dir, primary))
+
+    primary_dirs = {common_dir for _, common_dir, primary in checkouts if primary}
+    return tuple(
+        RepoCandidate(rel, _default_repository_id(rel), (root / rel).resolve().as_posix())
+        for rel, common_dir, primary in checkouts
+        if primary or common_dir not in primary_dirs
+    )
 
 
 def _layout_from_settings(root: Path, settings: dict[str, Any]) -> RepoLayout:
     configured = _configured_targets(root, settings)
     discovered = _discover_git_roots(root)
     if configured is not None:
-        configured_paths = {target.display_path for target in configured}
-        extras = [path for path in discovered if path not in configured_paths]
-        if extras and configured:
-            registered_common_dirs = {
-                common_dir
-                for target in configured
-                if (target.root_path / ".git").exists()
-                and (common_dir := _git_path(target.root_path, "--git-common-dir")) is not None
-            }
-            if registered_common_dirs:
-                extras = [
-                    path for path in extras
-                    if _git_path(root / path, "--git-common-dir") not in registered_common_dirs
-                ]
-        layout = RepoLayout("collection", configured, candidates=_candidates_for_discovered(root, extras))
+        placement, targets = "collection", configured
     elif "repos" in discovered or (not discovered and is_git_repo_root(root)):
         rel = "repos" if "repos" in discovered else "."
         target = _target(root, _default_repository_id(rel), rel, identity_source="reserved")
-        layout = RepoLayout("direct", (target,))
+        placement, targets = "direct", (target,)
     else:
-        candidates = _candidates_for_discovered(root, discovered)
-        layout = RepoLayout("collection" if candidates else "empty", (), candidates=candidates)
-    return layout
+        placement = "collection" if discovered else "empty"
+        targets = ()
+    return RepoLayout(placement, targets, _repository_candidates(root, discovered, targets))
 
 
 def repo_layout(root: Path) -> RepoLayout:
@@ -349,7 +354,7 @@ def repo_check_problems(root: Path, layout: RepoLayout) -> list[dict[str, str]]:
 
 
 def adopt_repositories(root: Path, *, all_candidates: bool = False, path: str = "", repo_id: str = "") -> RepoLayout:
-    settings = load_workspace_settings(root)
+    original, settings = _read_workspace_settings(root)
     layout = _layout_from_settings(root, settings)
     if all_candidates and repo_id:
         raise RepoctlError("--id selects one repository; omit it with --all")
@@ -383,18 +388,27 @@ def adopt_repositories(root: Path, *, all_candidates: bool = False, path: str = 
         return layout
     new_settings = {**settings, "repositories": entries}
     validated = _layout_from_settings(root, new_settings)
-    atomic_write(root / "docs/repoctl.json", json.dumps(new_settings, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    publish_text(
+        root / "docs/repoctl.json", json.dumps(new_settings, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        original_text=original, changed_code="workspace_settings_changed", display_path="docs/repoctl.json",
+    )
     return validated
 
 
-def load_workspace_settings(root: Path) -> dict[str, Any]:
+def _read_workspace_settings(root: Path) -> tuple[str | None, dict[str, Any]]:
     path = root / "docs/repoctl.json"
-    if not path.exists():
-        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        source = path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return None, {}
+    try:
+        data = json.loads(source)
     except json.JSONDecodeError as exc:
         raise RepoctlError(f"invalid docs/repoctl.json: {exc.msg}", code="invalid_repoctl_settings", path="docs/repoctl.json") from exc
     if not isinstance(data, dict):
         raise RepoctlError("docs/repoctl.json must contain a JSON object", code="invalid_repoctl_settings", path="docs/repoctl.json")
-    return data
+    return source, data
+
+
+def load_workspace_settings(root: Path) -> dict[str, Any]:
+    return _read_workspace_settings(root)[1]
