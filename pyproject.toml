@@ -1,6 +1,6 @@
 [project]
 name = "repoctl"
-version = "2.0.10"
+version = "2.0.11"
 description = "Markdown tasks and project source navigation"
 requires-python = ">=3.11"
 dependencies = ["markdown-it-py>=4.3,<5"]

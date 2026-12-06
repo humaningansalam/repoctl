@@ -10,7 +10,6 @@ import stat
 from typing import Any
 
 from .io import RepoctlError, _reject_symlinked_parent_chain, repoctl_lock
-from .knowledge_records import RECORDS_DIR
 from .repositories import REPO_ID_RE, load_workspace_settings
 
 
@@ -55,6 +54,8 @@ def _result(command: str, data: dict[str, Any]) -> dict[str, Any] | None:
     if command == "graph.search":
         values = [item["path"] for item in data["results"]]
         status = "found" if data.get("match_count") else "not_found"
+        if status == "not_found" and data["coverage"]["status"] == "partial":
+            status = "partial"
     elif command == "task.resume":
         task = data["task"]
         if task:
@@ -71,7 +72,7 @@ def _result(command: str, data: dict[str, Any]) -> dict[str, Any] | None:
         values = [entry.get("path") or entry.get("importer_path") for entry in entries]
         status = data.get("query_status", "unavailable")
     elif command == "knowledge.query":
-        values = [(RECORDS_DIR / (item["record"]["id"] + ".json")).as_posix() for item in data["results"]]
+        values = [item["path"] for item in data["results"]]
         status = "found" if data["matched_count"] else "not_found"
     else:
         return None

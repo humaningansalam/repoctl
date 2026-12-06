@@ -13,9 +13,10 @@ from uuid import uuid4
 
 from .io import Problem, RepoctlError, publish_text
 from .markdown import (
-    escape_inline_text, parse_frontmatter, plain_text_block, record_section_entry,
+    bullet_item_ranges, escape_inline_text, parse_frontmatter, plain_text_block, record_section_entry,
     replace_frontmatter_line, section_body, section_ranges,
 )
+from .repositories import load_workspace_settings
 
 OPEN_STATUSES = {"todo", "doing", "blocked"}
 CLOSED_STATUSES = {"done", "canceled"}
@@ -70,19 +71,62 @@ def _contained_path(root: Path, path: Path) -> None:
         raise RepoctlError("Task files cannot be symlinks", code="invalid_task_path", path=str(path))
 
 
-def load_task(path: Path, root: Path) -> Task:
+def _legacy_metadata(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(_read_text(path))
+    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _declares_v1_contract(root: Path) -> bool:
+    contract = _legacy_metadata(root / "docs/template-contract.json")
+    return (contract.get("schema") == "agent-handoff-template.document-contract"
+            and re.fullmatch(r"1\.[0-9]+\.[0-9]+", str(contract.get("version"))) is not None)
+
+
+def _v1_task_form(root: Path, path: Path, task_id: str) -> bool:
+    return (task_id == "T-YYYYMMDDHHMMSSZ" and path.parent == root / "docs/tasks"
+            and path.name in {"TEMPLATE.md", "PARENT_TEMPLATE.md"} and _declares_v1_contract(root))
+
+
+def load_task(path: Path, root: Path, *, require_id: bool = True) -> Task:
     _contained_path(root, path)
     text = _read_text(path)
-    fields, body = parse_frontmatter(text)
-    return Task(path, path.relative_to(root).as_posix(), fields, body, source_text=text)
+    relative = path.relative_to(root).as_posix()
+    try:
+        fields, body = parse_frontmatter(text)
+    except RepoctlError as exc:
+        raise RepoctlError(str(exc), code=exc.code, path=relative) from exc
+    task = Task(path, relative, fields, body, source_text=text)
+    if require_id and _v1_task_form(root, path, task.id):
+        raise RepoctlError("This is an unfilled v1 Task form", code="task_template_placeholder", path=relative)
+    if require_id and not task.id:
+        raise RepoctlError("Task has no id", code="missing_task_id", path=relative)
+    return task
 
 
-def load_tasks(root: Path) -> list[Task]:
+def load_tasks(root: Path, *, problems: list[Problem] | None = None) -> list[Task]:
     tasks: list[Task] = []
     for folder in (root / "docs/tasks", root / "docs/archive/tasks"):
-        for path in sorted(folder.glob("*.md")):
-            task = load_task(path, root)
-            if task.id or path.name.startswith("T-"):
+        try:
+            paths = sorted(path for path in folder.iterdir() if path.suffix == ".md")
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            if problems is None:
+                raise
+            problems.append(Problem.from_error(error, path=folder.relative_to(root).as_posix()))
+            continue
+        for path in paths:
+            try:
+                task = load_task(path, root, require_id=False)
+            except (RepoctlError, OSError, UnicodeError) as error:
+                if problems is None:
+                    raise
+                problems.append(Problem.from_error(error, path=path.relative_to(root).as_posix()))
+                continue
+            if (task.id or path.name.startswith("T-")) and not _v1_task_form(root, path, task.id):
                 tasks.append(task)
     return tasks
 
@@ -135,7 +179,7 @@ def resolve_task(root: Path, task_id: str) -> Task:
                 identities = _read_task_ids(path, root)
             except (RepoctlError, OSError, UnicodeError):
                 continue
-            if raw in identities:
+            if raw in identities and not _v1_task_form(root, path, raw):
                 id_matches.add(path)
     if len(id_matches) > 1:
         raise RepoctlError(f"Task id is ambiguous: {raw}", code="duplicate_task_id")
@@ -162,7 +206,44 @@ class TaskEdit:
     original_text: str | None = None
 
 
+def _legacy_task_authority(root: Path, edit: TaskEdit) -> str | None:
+    if _declares_v1_contract(root):
+        return "docs/template-contract.json"
+    if edit.original_text is None or not re.fullmatch(r"T-[0-9]{14}Z", edit.task_id):
+        return None
+    if load_workspace_settings(root).get("task_lifecycle") == "markdown":
+        return None
+    state_path = f"docs/tasks/.repoctl-state/{edit.task_id}.json"
+    state = _legacy_metadata(root / state_path)
+    if state.get("schema") == "repoctl.task.state" and state.get("task_id") == edit.task_id:
+        return state_path
+
+    if not re.fullmatch(rf"docs/tasks/{edit.task_id}--[a-z0-9]+(?:-[a-z0-9]+)*\.md", edit.path):
+        return None
+    try:
+        board = _read_text(root / "docs/BOARD.md")
+    except FileNotFoundError:
+        return None
+    registry_line = f"- {edit.path}"
+    if registry_line in board:
+        for section in section_ranges(board):
+            if section.heading == "## Board":
+                body = board[section.body_start:section.end]
+                if any(body[start:end].strip() == registry_line for start, end, _ in bullet_item_ranges(body)):
+                    return "docs/BOARD.md"
+    return None
+
+
 def apply_task_edit(root: Path, edit: TaskEdit) -> None:
+    authority = _legacy_task_authority(root, edit)
+    if authority:
+        message = (
+            "This workspace declares the v1 Task contract. Follow its Task instructions for changes."
+            if authority == "docs/template-contract.json" else
+            'This Task has Board lifecycle records. If the workspace now manages Tasks as Markdown, '
+            'set "task_lifecycle": "markdown" in docs/repoctl.json to use its 2.x lifecycle.'
+        )
+        raise RepoctlError(message, code="legacy_task_lifecycle", path=authority)
     path = root / edit.path
     _contained_path(root, path)
     publish_text(path, edit.text, original_text=edit.original_text,
@@ -217,8 +298,6 @@ def prepare_task_create(
 
 def _open_task(root: Path, task_id: str) -> Task:
     task = resolve_task(root, task_id)
-    if not task.id:
-        raise RepoctlError("Task has no id", code="missing_task_id", path=task.rel_path)
     if task.status not in TASK_STATUSES:
         raise RepoctlError(f"Unknown Task status: {task.status}", code="invalid_task_status", path=task.rel_path)
     if task.status in CLOSED_STATUSES:
@@ -294,16 +373,19 @@ def validate_tasks(tasks: list[Task]) -> list[Problem]:
         for heading, count in headings.items():
             if count > 1 and heading in {"## Handoff", "## Execution Log"}:
                 problems.append(Problem("error", "duplicate_section", f"Duplicate section: {heading}", task.rel_path))
+    checked: set[str] = set()
     for task in tasks:
         if task.parent and task.parent not in by_id:
             problems.append(Problem("warning", "missing_parent", f"Parent Task not found: {task.parent}", task.rel_path))
-        path: list[str] = []
+        positions: dict[str, int] = {}
         current = task.id
-        while current in by_id:
-            if current in path:
-                if current == task.id:
-                    problems.append(Problem("warning", "parent_cycle", "Parent relation is cyclic: " + " -> ".join([*path, current]), task.rel_path))
-                break
-            path.append(current)
+        while current in by_id and current not in checked and current not in positions:
+            positions[current] = len(positions)
             current = by_id[current].parent
+        if current in positions:
+            cycle = list(positions)[positions[current]:]
+            message = "Parent relation is cyclic: " + " -> ".join([*cycle, current])
+            for member in cycle:
+                problems.append(Problem("warning", "parent_cycle", message, by_id[member].rel_path))
+        checked.update(positions)
     return problems

@@ -7,13 +7,13 @@ The source Graph records files, declarations, symbols, and relationships found b
 - `graph build` analyzes the selected repository and updates its derived Graph and text index. `--rebuild` regenerates them from current inputs.
 - `graph search QUERY` searches current source and authored documents. Use `--repo-id ID` to select a repository or `--workspace` for workspace documents. `--limit` controls returned files (default 20; -1 returns all matches). `--format text|markdown` selects a readable rendering; `--json` returns structured results.
 - `graph query` reads the stored Graph using a file, import, symbol, caller, callee, or impact selector. It returns the matching nodes, edges, paths, and diagnostics. Impact traversal uses the requested depth.
-- `graph workflow` locates a route or symbol implementation and its observed relationships and tests. When a route matches several handlers, select a returned handler with `--symbol NAME --in-file PATH`. Verb-specific decorators identify the HTTP method for matching test requests.
+- `graph workflow` locates a route or symbol implementation and its observed relationships and tests. When a route matches several handlers, select a returned handler with `--symbol NAME --in-file PATH`. Python route discovery recognizes literal positional paths and the `path=` and `rule=` keyword forms. Verb-specific decorators identify the HTTP method for matching test requests. Other indexed source languages report incomplete route coverage.
 
 Use each command's `--help` for selectors. Select the repository explicitly when the workspace contains several.
 
 ## Text search
 
-Each result identifies the file, source kind, line range, snippet and SHA-256 of its bytes. Snippet lines show up to 240 characters, with an ellipsis where text was omitted. Line numbers refer to the original file. Exact paths, filenames and stems rank first. For an identifier query, a whole, case-sensitive occurrence ranks ahead of split-word matches and anchors the snippet. BM25 orders files within each group, using the same scoring for every file kind.
+Each result identifies the file, source kind, line range, snippet and SHA-256 of its bytes. Snippet lines show up to 240 characters, with an ellipsis where text was omitted. Line numbers refer to the original file. Exact paths, filenames and stems rank first. For an identifier query, a whole, case-sensitive occurrence ranks ahead of split-word matches and anchors the snippet. Among equally exact matches, current files rank before workspace evidence and archive copies. For identifier searches, source lines containing a declaration keyword followed by the exact name get priority among such matches. This text-ranking hint also selects the snippet line. BM25 orders the remaining ties.
 
 Search reports total matches, returned count, truncation, files searched, and skipped files. Non-UTF-8 and binary files are outside the text corpus. Unreadable sources or files that change during a read produce partial coverage.
 
@@ -23,7 +23,9 @@ Search is read-only. It can scan current files without a saved index. When an in
 
 ## Relationship meaning
 
-A resolved edge has supporting syntax or analyzer evidence. Unresolved and ambiguous relations retain the analyzer's candidates and reasons. Dynamic calls do not establish a target unless the provider resolves it. Each provider reports the files it analyzed, failed to analyze, or does not support.
+A missing symbol or import with partial provider coverage returns `query_status: partial`. A symbol lookup scoped to a successfully analyzed file can return `not_found`.
+
+A resolved edge has supporting syntax or analyzer evidence. Unresolved and ambiguous relations retain the analyzer's candidates and reasons. When the Kotlin parser accepts a top-level class or object header but encounters a syntax error elsewhere, that name and its source location remain available; the file retains partial coverage and contributes no resolved calls. Dynamic calls do not establish a target unless the provider resolves it. Each provider reports the files it analyzed, failed to analyze, or does not support.
 
 Client RPC ownership follows SQL FUNCTION definitions and explicit catalog changes in source-path and statement order. Transaction and savepoint rollback restore the preceding source state. Names use the namespace and type evidence available at that statement; later declarations do not change earlier bindings. Incomplete identity or dynamic catalog effects retain uncertainty. A stored routine's body contributes references; defining that routine does not execute its body or change another function's ownership. Relationships between SQL migration files use definitions in preceding files.
 

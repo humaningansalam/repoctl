@@ -24,7 +24,7 @@ With `"debug_mode": true` in the workspace's `docs/repoctl.json`, commands that 
 
 ## Task results
 
-Task identity includes `id`, `title`, `status`, `path`, `repo_id` and `parent`. Task paths are relative to the workspace. Use a workspace-relative document path such as `docs/tasks/review.md` to select a specific file. Other references can match an authored ID or a bare filename. If they select different documents, the command reports the matching paths so the caller can choose one.
+Task identity includes `id`, `title`, `status`, `path`, `repo_id` and `parent`. Task paths are relative to the workspace. Use a workspace-relative document path such as `docs/tasks/review.md` to select a specific file. Other references can match an authored ID or a bare filename. If they select different documents, the command reports the matching paths so the caller can choose one. Selecting a document without a Task ID reports `missing_task_id` and its path.
 
 | Command | Result |
 | --- | --- |
@@ -34,19 +34,23 @@ Task identity includes `id`, `title`, `status`, `path`, `repo_id` and `parent`. 
 | `task show` | Task identity, parsed `frontmatter` and authored `body` |
 | `task show --summary` | Task identity |
 | `task show --section <HEADING>` | `task`, `section` and that section's `body` |
-| `task resume <ID>` | `task` and authored `handoff`. A blocked Task also returns `blocked_reason`. `--full` includes body and frontmatter |
+| `task resume <ID>` | `task`, authored `handoff`, and `knowledge` with `records`, `available_count`, `truncated`, and the selected `repo_id`. A blocked Task also returns `blocked_reason`. `--full` includes body and frontmatter |
 | `task resume` | The single live Task, or `task: null` and a `candidates` list |
 | `task create`, `start`, `block`, `finish`, `cancel` | `task_id`, resulting `path` and `status` |
 
 For a selected Task, compact `task resume --json` lists the uniquely named level-two document sections in document order, omitting the Handoff when its text is already returned. CommonMark identifies block boundaries; headings inside lists, code or HTML are not document sections. Read an entry with `task show <ID> --section <HEADING>`. Section reads omit surrounding blank lines and preserve content indentation and trailing spaces. Use `task resume <ID> --full` to read the whole Markdown document, including frontmatter and repeated sections. With repeated Handoff sections, `--full` returns the complete body, sets `handoff` to `null` and includes a `duplicate_section` warning instead of selecting one section.
 
+If some Task files cannot be read or parsed, `check`, `task list`, and `task resume` without an ID return exit status 2 with the affected paths alongside the readable results. The check count includes readable Task documents. Implicit resume returns candidates for explicit selection when the scan is incomplete.
+
 Task statuses are `todo`, `doing`, `blocked`, `done` and `canceled`. Finishing and canceling update the selected document in place. Task selection reads `docs/tasks/` and `docs/archive/tasks/`; location does not determine status. Parent and dependency fields describe relationships; each Task changes status independently.
 
 `task create --body-file` reads an authored UTF-8 Markdown body. Lifecycle commands retain the Task path and authored body. Titles, finish summaries and block/cancel reasons are plain text; notes are recorded in Execution Log at a document block boundary. If a trailing code or HTML block would absorb a new section, the section is placed before its containing section, or before an unsectioned body. A supplied block reason is also the current `blocked_reason` in Task frontmatter. Repeating the same block preserves the note. A new reason replaces the current one, and leaving `blocked` clears it. On resume, a blocked Task without an explicit current reason returns `null`.
 
+Workspaces declaring the v1 template document contract use the original Board and archive lifecycle. Read their authored Tasks with `list`, `show` and `resume`. The two shipped forms with their placeholder ID are omitted. Task writes, including creation, return `legacy_task_lifecycle` in that workspace. A workspace already converted to editable 2.x Tasks can set `"task_lifecycle": "markdown"` in `docs/repoctl.json`. Thereafter status changes update the Task at its existing path and preserve old Board entries and state records. An explicit v1 document contract takes precedence. Without an explicit selection, a matching historical state record or canonical live Board entry on a timestamp-ID Task continues to protect it.
+
 ## Backlog results
 
-`backlog list` returns `items`; `add`, `show` and `remove` return `item`. Each item includes its ID, plain-text `title`, Markdown `raw` and source line range. Lists accept CommonMark `-`, `+` and `*` bullet markers. `--body-file` supplies authored Markdown; its whitespace is retained inside the list item. Addition returns the item at the new insertion position.
+`backlog list` returns `items`; `add`, `show` and `remove` return `item`. Each item includes its ID, plain-text `title`, Markdown `raw` and source line range. Lists accept CommonMark `-`, `+` and `*` bullet markers. `--body-file` supplies authored Markdown; its whitespace is retained inside the list item. Addition returns the item at the new insertion position. Adding an identical item reports `duplicate_backlog_id` and preserves the existing entry.
 
 Task, Backlog and repository registration edits compare the original contents immediately before publishing. A detected change leaves the current document untouched and returns an error. Replacing an existing document preserves its file permissions.
 
@@ -54,9 +58,11 @@ Task, Backlog and repository registration edits compare the original contents im
 
 Knowledge records contain an ID, repository association and claim. Optional fields hold a kind, reason, source references, applicability paths, replaced record IDs and author.
 
-Workspace notes use an empty `repo_id`. `--repo-id <ID>` selects records associated with that ID. A cited source is an existing workspace-relative file; its saved reference contains a `content_sha256`.
+Workspace notes use an empty `repo_id`. With no selector, `knowledge query`, `show`, `status` and `check` read across all scopes in the selected workspace. `--workspace` selects workspace notes and `--repo-id <ID>` selects that product. `task create` and `knowledge add` validate an explicit product ID against the workspace's repositories, including configured checkouts that are currently offline. A cited source is an existing workspace-relative file; its saved reference contains a `content_sha256`.
 
-`knowledge add` returns `record` and `record_path`. Query entries include `exact_match` and `matched_terms` for the match. Queries select active records by default; `--include-superseded` also returns replaced records. A negative `--limit` returns all matches; zero returns counts only.
+A completed Task with one nonempty `## Knowledge` section contributes one record. Its ID derives from the Task ID, and its source is the Task document at its current path. Editing the section updates that claim. Completing a Task writes only the Task. `task resume` includes up to five active workspace and selected product records. Each returned entry supplies its ID, path, product scope, and a claim preview of up to 400 characters. A Task without a product ID includes the single available product when unambiguous. `task resume --full` in text mode still prints the original Markdown.
+
+`knowledge add` returns `record` and `record_path`. Query entries include `exact_match` and `matched_terms` for the match. Queries select active records by default; `--include-superseded` also returns replaced records. Queries made entirely of symbols match their literal text. A blank query lists records. A negative `--limit` returns all matches; zero returns counts only.
 
 Record `status` is `active` or `superseded`. `source_statuses` independently observes each cited file as `unchanged`, `changed`, `missing` or `unavailable`. An unavailable source could not be read. The saved source hash identifies the cited content. Applicability in `applies_to.paths` is relative to the associated repository, or to the workspace for workspace records.
 

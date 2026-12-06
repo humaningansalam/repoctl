@@ -138,7 +138,7 @@ def resolve_repo_selector_path(
 
 
 def _git_path(path: Path, option: str) -> Path | None:
-    if not path.exists():
+    if not path.is_dir():
         return None
     result = subprocess.run(["git", "rev-parse", option], cwd=path, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
     if result.returncode != 0 or not result.stdout.strip():
@@ -236,7 +236,23 @@ def _discover_git_roots(root: Path) -> list[str]:
 
 
 def _default_repository_id(rel: str) -> str:
-    return "main" if rel in {".", "repos"} else rel.rsplit("/", 1)[-1]
+    name = "main" if rel in {".", "repos"} else rel.rsplit("/", 1)[-1]
+    if REPO_ID_RE.fullmatch(name):
+        return name
+    slug = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-_")
+    if not slug:
+        return "repo"
+    return slug if slug[0].isalpha() else f"repo-{slug}"
+
+
+def _available_repository_id(rel: str, used: set[str]) -> str:
+    base = _default_repository_id(rel)
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    return candidate
 
 
 def _repository_candidates(root: Path, discovered: list[str], targets: tuple[RepoTarget, ...]) -> tuple[RepoCandidate, ...]:
@@ -260,11 +276,14 @@ def _repository_candidates(root: Path, discovered: list[str], targets: tuple[Rep
             checkouts.append((rel, common_dir, primary))
 
     primary_dirs = {common_dir for _, common_dir, primary in checkouts if primary}
-    return tuple(
-        RepoCandidate(rel, _default_repository_id(rel), (root / rel).resolve().as_posix())
-        for rel, common_dir, primary in checkouts
-        if primary or common_dir not in primary_dirs
-    )
+    paths = [rel for rel, common_dir, primary in checkouts if primary or common_dir not in primary_dirs]
+    used = {target.id for target in targets}
+    suggestions: dict[str, str] = {}
+    # Give directories with an existing valid name first choice of that ID.
+    for rel in sorted(paths, key=lambda path: not REPO_ID_RE.fullmatch(path.rsplit("/", 1)[-1])):
+        suggestions[rel] = _available_repository_id(rel, used)
+        used.add(suggestions[rel])
+    return tuple(RepoCandidate(rel, suggestions[rel], (root / rel).resolve().as_posix()) for rel in paths)
 
 
 def _layout_from_settings(root: Path, settings: dict[str, Any]) -> RepoLayout:
@@ -311,15 +330,19 @@ def source_target(root: Path, *, repo_id: str | None = None, workspace: bool = F
     return workspace_target(root) if workspace else require_repo_target(root, repo_id=repo_id)
 
 
+def registered_repo_target(root: Path, repo_id: str, *, layout: RepoLayout | None = None) -> RepoTarget:
+    for target in (layout or repo_layout(root)).targets:
+        if target.id == repo_id:
+            return target
+    raise RepoctlError(f"repository not found: {repo_id}", code="repository_not_found")
+
+
 def require_repo_target(root: Path, repo_id: str | None = None, *, layout: RepoLayout | None = None) -> RepoTarget:
     layout = layout or repo_layout(root)
     if not layout.targets:
         raise RepoctlError("product repository is missing", code="repository_not_found")
     if repo_id:
-        for target in layout.targets:
-            if target.id == repo_id:
-                return _require_git_target(target)
-        raise RepoctlError(f"repository not found: {repo_id}", code="repository_not_found")
+        return _require_git_target(registered_repo_target(root, repo_id, layout=layout))
     if len(layout.targets) > 1:
         raise RepoctlError("multiple product repositories configured; pass --repo-id", code="repository_selector_required")
     return _require_git_target(layout.targets[0])
@@ -354,10 +377,12 @@ def repo_check_problems(root: Path, layout: RepoLayout) -> list[dict[str, str]]:
 
 
 def adopt_repositories(root: Path, *, all_candidates: bool = False, path: str = "", repo_id: str = "") -> RepoLayout:
+    if all_candidates and (path or repo_id):
+        raise RepoctlError("--all cannot be combined with a path or --id")
+    if not all_candidates and not path:
+        raise RepoctlError("select a repository path or use --all")
     original, settings = _read_workspace_settings(root)
     layout = _layout_from_settings(root, settings)
-    if all_candidates and repo_id:
-        raise RepoctlError("--id selects one repository; omit it with --all")
     inferred = [
         (target.id, target.display_path) for target in layout.targets
         if target.identity_source == RepositoryIdentitySource.RESERVED
@@ -366,9 +391,9 @@ def adopt_repositories(root: Path, *, all_candidates: bool = False, path: str = 
         selected = inferred + [(candidate.suggested_id, candidate.display_path) for candidate in layout.candidates]
     else:
         rel = _safe_rel(path)
-        identity = repo_id or next(
-            (target.id for target in layout.targets if target.display_path == rel), _default_repository_id(rel)
-        )
+        suggested = {candidate.display_path: candidate.suggested_id for candidate in layout.candidates}
+        suggested.update({target.display_path: target.id for target in layout.targets})
+        identity = repo_id or suggested.get(rel) or _available_repository_id(rel, set(suggested.values()))
         selected = [(inferred_id, inferred_path) for inferred_id, inferred_path in inferred if inferred_path != rel]
         selected.append((identity, rel))
     if not selected:

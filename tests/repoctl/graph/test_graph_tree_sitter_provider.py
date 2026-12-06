@@ -385,3 +385,15 @@ def test_rust_scoped_module_call_graph_end_to_end(tmp_path,monkeypatch,capsys) -
     result=json.loads(capsys.readouterr().out)['data']['result']
     assert any(item['path']=='src/main.rs' and item['relation']=='resolved'
                for item in result['stages']['callers_or_dependents'])
+
+
+def test_kotlin_keeps_only_intact_type_headers_when_parser_cannot_read_body(tmp_path: Path) -> None:
+    target = RepoTarget("main", tmp_path, "repos", RepositoryIdentitySource.RESERVED)
+    path = "Model.kt"
+    source = "package sample\nclass Visible {\n fun broken() { val x = }\n}\nclass Bad : ??? { }\n"
+    (tmp_path / path).write_text(source)
+    entry = CodeIndexEntry(path, "repos/" + path, "java", "source", [], [], [])
+    result = build_tree_sitter_semantics(target=target, entries=[entry])
+    assert [(s.name, s.anchor.start_line) for s in result.symbols] == [("Visible", 2)]
+    assert result.symbol_failed_paths == result.call_failed_paths == (path,)
+    assert not result.calls

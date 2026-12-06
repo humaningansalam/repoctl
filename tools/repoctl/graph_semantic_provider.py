@@ -26,7 +26,7 @@ PROVIDER_INPUT_VERSIONS = {
     "typescript_compiler": 4,
     "dart_analyzer": 3,
     "csharp_roslyn": 2,
-    "tree_sitter_structural": 4,
+    "tree_sitter_structural": 5,
 }
 
 

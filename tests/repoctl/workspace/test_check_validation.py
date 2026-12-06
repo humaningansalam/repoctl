@@ -110,3 +110,23 @@ def test_explicit_task_operations_ignore_unrelated_malformed_archive(tmp_path: P
     code, checked = run_json(tmp_path, capsys, "check")
     assert code == 2
     assert checked["problems"][0]["code"] == "duplicate_frontmatter_key"
+
+
+def test_bad_documents_preserve_readable_results_without_auto_selecting(tmp_path: Path, capsys) -> None:
+    write_workspace(tmp_path)
+    add_task(tmp_path, "good.md", task_text("working", status="doing"))
+    add_task(tmp_path, "broken.md", "---\nid: bad\nid: duplicate\n---\n")
+    (tmp_path / "docs/archive/tasks/bad-encoding.md").write_bytes(b"\xff")
+    expected_paths = {"docs/tasks/broken.md", "docs/archive/tasks/bad-encoding.md"}
+    for args in [("check",), ("task", "list"), ("task", "resume")]:
+        code, result = run_json(tmp_path, capsys, *args)
+        assert code == 2 and result["ok"] is False
+        assert {p["path"] for p in result["problems"]} == expected_paths
+        if args == ("check",):
+            assert result["data"]["task_count"] == 1
+        elif args[-1] == "list":
+            assert [t["id"] for t in result["data"]["tasks"]] == ["working"]
+        else:
+            assert result["data"]["task"] is None
+            assert [t["id"] for t in result["data"]["candidates"]] == ["working"]
+    assert run_json(tmp_path, capsys, "task", "resume", "working")[0] == 0

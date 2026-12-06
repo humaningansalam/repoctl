@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 
 from tests.repoctl.graph.test_graph_build import _materialize
@@ -82,7 +83,7 @@ def test_graph_query_file_returns_typed_subgraph(tmp_path: Path, monkeypatch, ca
     assert incomplete["data"]["materialization"]["status"] == "materialized_degraded"
     assert incomplete["data"]["materialization"]["components"]["relations"] == "available"
     assert incomplete["data"]["materialization"]["components"]["provider_artifacts"] == "unavailable"
-    assert any(warning["code"] == "graph_provider_artifacts_unavailable" for warning in incomplete["warnings"])
+    assert [warning["code"] for warning in incomplete["warnings"]].count("graph_provider_artifacts_unavailable") == 1
 
     removed_provider_path.rename(provider_path)
     provider_data = json.loads(provider_path.read_text(encoding="utf-8"))
@@ -100,6 +101,31 @@ def test_graph_query_file_returns_typed_subgraph(tmp_path: Path, monkeypatch, ca
     assert any(warning["code"] == "graph_provider_artifacts_unavailable" for warning in invalid_materialization["warnings"])
 
 
+
+
+def test_graph_reads_each_artifact_once_per_query_and_workflow(tmp_path: Path, monkeypatch, capsys) -> None:
+    from tools.repoctl import graph_store
+
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    (repo / "app.py").write_text("def run(): return 1\n", encoding="utf-8")
+    _materialize(tmp_path)
+    reads: Counter[Path] = Counter()
+    read = graph_store._read_materialization_json
+
+    def observe(root: Path, path: Path, target):
+        reads[path] += 1
+        return read(root, path, target)
+
+    monkeypatch.setattr(graph_store, "_read_materialization_json", observe)
+    for args in (("query", "--file", "app.py"), ("workflow", "--symbol", "run")):
+        reads.clear()
+        assert main(["--workspace-root", str(tmp_path), "graph", *args, "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["freshness"]["status"] == "current"
+        assert {path.name for path in reads} >= {"manifest.json", "snapshot.json", "python_ast.json"}
+        assert set(reads.values()) == {1}
 
 
 def test_graph_query_import_returns_declaring_files(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -195,6 +221,28 @@ def test_graph_call_query_reports_defined_but_missing_provider_as_unavailable(tm
     assert any(warning["code"] == "graph_query_unavailable" for warning in payload["warnings"])
 
 
+def test_missing_graph_symbol_requires_complete_coverage(tmp_path: Path, monkeypatch, capsys) -> None:
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    (repo / "healthy.py").write_text("def available(): pass\n", encoding="utf-8")
+    (repo / "broken.py").write_text("def hidden(: pass\n", encoding="utf-8")
+    _materialize(tmp_path)
+    monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
+
+    for selector in ("--symbol", "--callers-of", "--callees-of", "--impact-symbol", "--import"):
+        assert main(["graph", "query", selector, "hidden", "--json"]) == 0
+        result = json.loads(capsys.readouterr().out)["data"]
+        assert result["query_status"] == "partial"
+        assert result["completeness"]["provider_coverage"]["symbols"]["failed_paths"] == ["broken.py"]
+    for name, scope, status in [
+        ("available", [], "found"), ("hidden", ["--in-file", "healthy.py"], "not_found"),
+        ("hidden", ["--in-file", "broken.py"], "unavailable"),
+    ]:
+        assert main(["graph", "query", "--symbol", name, *scope, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["data"]["query_status"] == status
+
+
 def test_graph_shell_only_repo_reports_provider_coverage_as_unsupported(tmp_path: Path, monkeypatch, capsys) -> None:
     write_workspace(tmp_path)
     repo = tmp_path / "repos"
@@ -258,3 +306,23 @@ def test_symbol_neighborhood_is_independent_of_snapshot_edge_order(tmp_path: Pat
     assert forward == reversed_result
     assert {node["facts"]["provider"]["name"] for node in forward["nodes"] if node["kind"] == "symbol"} == {"chosen"}
     assert len([node for node in forward["nodes"] if node["kind"] == "anchor"]) == 1
+
+
+def test_graph_recovery_command_selects_external_workspace_from_another_directory(tmp_path: Path, capsys) -> None:
+    import shlex
+    import subprocess
+
+    root = tmp_path / "writer's workspace"
+    root.mkdir()
+    write_workspace(root)
+    init_repo(root / "repos")
+    (root / "repos/app.py").write_text("def computed(): return 2\n")
+    args = ["--workspace-root", str(root), "graph", "query", "--symbol", "computed", "--json"]
+    assert main(args) == 1
+    problem = json.loads(capsys.readouterr().out)["problems"][0]
+    command = shlex.split(problem["message"].split("; run ", 1)[1])
+    assert command[1:3] == ["--workspace-root", str(root)]
+    assert Path(command[0]).is_absolute()
+    subprocess.run([*command, "--json"], cwd=tmp_path, check=True, capture_output=True)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["query_status"] == "found"

@@ -69,3 +69,17 @@ def test_broken_runtime_venv_does_not_silently_use_system_python(tmp_path: Path)
     rejected = _invoke(runtime)
     assert rejected.returncode == 127
     assert "has no pyvenv.cfg" in rejected.stderr
+
+
+def test_task_command_reports_missing_core_dependency_in_the_json_contract(tmp_path: Path) -> None:
+    runtime = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, "-S", "-B", "-m", "tools.repoctl", "--workspace-root", str(tmp_path),
+         "task", "list", "--json"],
+        cwd=runtime, env={**os.environ, "PYTHONPATH": ""}, text=True, capture_output=True,
+    )
+    assert result.returncode == 2 and result.stderr == ""
+    payload = json.loads(result.stdout)
+    assert payload["command"] == "task.list" and not payload["ok"]
+    assert payload["problems"][0]["code"] == "runtime_dependency_missing"
+    assert "uv sync --locked --no-dev" in payload["problems"][0]["message"]

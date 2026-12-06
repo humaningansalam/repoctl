@@ -57,6 +57,8 @@ def test_search_reads_actual_sources_and_keeps_records_separate(tmp_path: Path) 
         "docs/tasks/TASK-1.md", "docs/archive/tasks/TASK-2.md",
         "docs/archive/task-evidence/irrecoverable/T-2/task.md",
         "docs/evidence/run/before/docs/tasks/T-20261021--scheduler.md",
+        "docs/evidence/run/before/docs/tasks/design-review.md",
+        "docs/evidence/run/before/docs/archive/tasks/accepted.md",
         "docs/knowledge/records/K-1.json", "docs/BOARD.md",
     ):
         _write(tmp_path, path, "needle " * 100)
@@ -232,12 +234,12 @@ def test_unreadable_source_reports_partial_coverage(tmp_path: Path, monkeypatch)
     _write(tmp_path, "repos/readable.py", "needle = True\n")
     blocked = tmp_path / "repos/blocked.py"
     blocked.write_text("needle = False\n")
-    read_bytes = Path.read_bytes
-    def read(path: Path) -> bytes:
+    open_file = Path.open
+    def open_source(path: Path, *args, **kwargs):
         if path == blocked:
             raise PermissionError("fixture denied")
-        return read_bytes(path)
-    monkeypatch.setattr(Path, "read_bytes", read)
+        return open_file(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", open_source)
     data, problems = search_sources(tmp_path, target=target, query="needle")
     assert data["coverage"]["status"] == "partial"
     assert data["coverage"]["files_searched"] == 1
@@ -273,3 +275,44 @@ def test_search_snippet_preserves_physical_source_lines(tmp_path: Path, newline:
         assert (result["line_start"], result["line_end"]) == (1, 2)
         assert result["snippet"] == text.removesuffix(newline)
         assert result["content_sha256"] == "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_cold_search_keeps_utf8_split_at_binary_probe_boundary_and_skips_binary_tail(tmp_path: Path, monkeypatch) -> None:
+    import io
+    source = source_index.SourceFile("input", tmp_path / "input", "text")
+    source.absolute_path.write_bytes(b"x")
+    class BinaryStream(io.BytesIO):
+        def read(self, size=-1):
+            assert 0 <= size <= 8192, "binary tail was read"
+            return super().read(size)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", lambda *args: BinaryStream(b"PK\x00" + b"x" * 30000))
+        document, skipped, problem = source_index.read_source(source)
+    assert document is None and skipped["reason"] == "binary" and problem is None
+    text = "x" * 8191 + "한글 문서"
+    source.absolute_path.write_text(text)
+    document, skipped, problem = source_index.read_source(source)
+    assert document.text == text and skipped is None and problem is None
+
+
+def test_search_prefers_current_declaration_while_retaining_evidence(tmp_path: Path) -> None:
+    target = _repository(tmp_path)
+    active = "repos/app/lib/client.dart"
+    old = "repos/docs/evidence/snapshot/app/lib/client.dart"
+    _write(tmp_path, active, "// ExampleClient details\n" * 8 + "final class ExampleClient {}\n")
+    _write(tmp_path, old, "class ExampleClient {}\n")
+    _write(tmp_path, "repos/info.txt", "ExampleClient " * 300)
+    for indexed in (False, True):
+        if indexed:
+            materialize_source_index(tmp_path, target=target)
+        data, problems = search_sources(tmp_path, target=target, query="ExampleClient", limit=-1)
+        assert not problems
+        assert data["results"][0]["path"] == active
+        assert "final class ExampleClient" in data["results"][0]["snippet"]
+        assert {row["path"] for row in data["results"]} == {active, old, "repos/info.txt"}
+
+
+def test_ascii_token_boundaries_match_unicode_tokenization() -> None:
+    sample = "HTTP2Server TestABCMore 42ABcd UPPER snake_case x509TLS2Found ƛ"
+    expected = source_index.tokenize(sample)[:-1]
+    assert source_index.tokenize(sample[:-1]) == expected

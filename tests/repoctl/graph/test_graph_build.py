@@ -332,6 +332,43 @@ def test_graph_freshness_reports_current_knowledge_read_problems(tmp_path: Path,
     assert meta["materialization"]["status"] == "reused"
 
 
+def test_build_resolves_imports_only_for_changed_inputs(tmp_path: Path, monkeypatch) -> None:
+    from tools.repoctl import graph, graph_store
+
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    source = repo / "app.py"
+    source.write_text("from service import get\ndef run(): return get()\n")
+    (repo / "service.py").write_text("def get(): return 1\n")
+    target = require_repo_target(tmp_path, repo_id="main")
+    calls = []
+    resolve = graph_store.resolve_code_imports
+
+    def observed(entries, *, repo):
+        calls.append(repo)
+        return resolve(entries, repo=repo)
+
+    monkeypatch.setattr(graph_store, "resolve_code_imports", observed)
+    monkeypatch.setattr(graph, "resolve_code_imports", observed)
+    first, problems, _ = materialize_graph(tmp_path, target=target)
+    assert first is not None and not problems and calls == [repo]
+    manifest = tmp_path / ".repoctl-state/graph/main/manifest.json"
+    previous = manifest.stat()
+    calls.clear()
+
+    reused, problems, meta = materialize_graph(tmp_path, target=target)
+    assert reused and not problems and meta["materialization"]["status"] == "reused"
+    assert calls == []
+    assert (manifest.stat().st_ino, manifest.stat().st_mtime_ns) == (previous.st_ino, previous.st_mtime_ns)
+
+    source.write_text("def run(): return 2\n")
+    updated, problems, _ = materialize_graph(tmp_path, target=target)
+    assert updated is not None and not problems and calls == [repo]
+    assert updated.snapshot_digest != first.snapshot_digest
+    assert not any(edge.kind == "IMPORTS_FILE" for edge in updated.edges)
+
+
 def test_graph_materialization_reuses_unchanged_inputs(tmp_path: Path) -> None:
     write_workspace(tmp_path)
     repo = tmp_path / "repos"

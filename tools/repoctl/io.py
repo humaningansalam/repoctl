@@ -35,6 +35,11 @@ class Problem:
     path: str | None = None
     cause_code: str | None = None
 
+    @classmethod
+    def from_error(cls, error: Exception, *, path: str | None = None) -> Problem:
+        code = getattr(error, "code", "io_error" if isinstance(error, OSError) else "invalid_input")
+        return cls("error", code, str(error), path or getattr(error, "path", None))
+
     def to_dict(self) -> dict[str, str]:
         data = {"severity": self.severity, "code": self.code, "message": self.message}
         if self.path is not None:

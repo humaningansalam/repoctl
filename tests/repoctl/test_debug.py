@@ -65,3 +65,22 @@ def test_debug_keeps_concurrent_events_and_marks_rotation(tmp_path: Path, monkey
     record(0)
     capture = debug.debug_summary(tmp_path)["capture"]
     assert capture["incomplete"] and capture["event_count"] == 1
+
+
+def test_incomplete_search_does_not_record_a_definitive_miss(tmp_path: Path, monkeypatch, capsys):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/repoctl.json").write_text('{"debug_mode":true}')
+    source = tmp_path / "docs/design.md"
+    source.write_text("the only match")
+    open_file = Path.open
+
+    def unavailable(path, *args, **kwargs):
+        if path == source:
+            raise PermissionError("source is unavailable")
+        return open_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", unavailable)
+    assert main(["--workspace-root", str(tmp_path), "graph", "search", "match", "--workspace", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["data"]["match_count"] == 0 and result["data"]["coverage"]["status"] == "partial"
+    assert debug.debug_summary(tmp_path)["commands"]["graph.search"]["result_statuses"] == {"partial": 1}

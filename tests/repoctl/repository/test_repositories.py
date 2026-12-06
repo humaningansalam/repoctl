@@ -359,3 +359,26 @@ def test_working_tree_identity_reports_failed_reads_without_inventing_content(tm
     expected = "repository_file_unreadable" if failure == "unreadable" else "repository_file_changed_during_read"
     assert state.problem_code == expected
     assert "app.py" in state.reason
+
+
+def test_adoption_uses_usable_distinct_suggestions_for_real_checkout_names(tmp_path: Path) -> None:
+    for name in ("My.App", "my-app", "제품", "repo", "2026-service"):
+        init_repo(tmp_path / "repos" / name)
+    suggestions = {c.display_path: c.suggested_id for c in repo_layout(tmp_path).candidates}
+    assert suggestions == {
+        "repos/My.App": "my-app-2", "repos/my-app": "my-app",
+        "repos/제품": "repo-2", "repos/repo": "repo", "repos/2026-service": "repo-2026-service",
+    }
+    chosen = adopt_repositories(tmp_path, path="repos/My.App")
+    assert chosen.targets[0].id == suggestions["repos/My.App"]
+    all_targets = adopt_repositories(tmp_path, all_candidates=True).targets
+    assert {r.display_path: r.id for r in all_targets} == suggestions
+    assert adopt_repositories(tmp_path, all_candidates=True).targets == all_targets
+
+
+def test_adopt_rejects_conflicting_scope_without_registering_other_repos(tmp_path: Path) -> None:
+    init_repo(tmp_path / "repos/one")
+    init_repo(tmp_path / "repos/two")
+    with pytest.raises(RepoctlError, match="--all"):
+        adopt_repositories(tmp_path, all_candidates=True, path="repos/one")
+    assert not (tmp_path / "docs/repoctl.json").exists()

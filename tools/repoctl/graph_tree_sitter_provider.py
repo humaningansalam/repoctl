@@ -214,6 +214,26 @@ def _rust_module_call(node: Any, source: bytes) -> tuple[str, str] | None:
     return _node_text(source, module), _node_text(source, name)
 
 
+def _kotlin_type_headers(path: str, source: bytes, root: Any, line_starts: list[int]) -> list[PreciseSymbol]:
+    symbols = []
+    for node in root.named_children:
+        if node.type not in {"class_declaration", "object_declaration"}:
+            continue
+        # Errors inside the body do not invalidate an explicitly parsed type header.
+        if any(child.has_error or child.is_missing for child in node.children if child.type != "class_body"):
+            continue
+        name_node = next((child for child in node.named_children if child.type == "type_identifier"), None)
+        if name_node is None:
+            continue
+        name = _node_text(source, name_node)
+        symbols.append(PreciseSymbol(
+            path=path, provider=PROVIDER, provider_symbol_id=f"{path}:{node.start_byte}:{name}",
+            language="kotlin", kind="type", name=name, qualified_name=name,
+            anchor=_anchor(path, name_node, line_starts),
+        ))
+    return symbols
+
+
 def build_tree_sitter_semantics(
     *, target: RepoTarget, entries: list[CodeIndexEntry],
     analysis_paths: set[str] | None = None,
@@ -270,8 +290,8 @@ def build_tree_sitter_semantics(
             continue
         if tree.root_node.has_error:
             failed.append(path)
-            # A syntax-invalid source may still yield nodes, but the Graph
-            # must not present them as resolved semantic relations.
+            if language == "kotlin":
+                all_symbols.extend(_kotlin_type_headers(path, source, tree.root_node, line_starts))
             continue
         symbols: list[PreciseSymbol] = []
         direct_calls: list[tuple[PreciseSymbol, Any, str]] = []

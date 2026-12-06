@@ -51,14 +51,17 @@ def _clip_line(line: str, match: tuple[int, int]) -> str:
     return "…" + line[left:right] + "…"
 
 
-def _snippet(text: str, terms: set[str], query: str, identifier: re.Pattern[str] | None) -> tuple[int, int, str]:
+def _snippet(
+    text: str, terms: set[str], query: str, identifier: re.Pattern[str] | None,
+    declaration: re.Pattern[str] | None,
+) -> tuple[int, int, str]:
     source = source_lines(text)
     lines = [line.rstrip("\r\n") for line in source]
     if not lines:
         return 1, 1, ""
     folded = query.casefold()
     matches = (
-        (bool(identifier and identifier.search(line)), folded in line.casefold(),
+        (bool(declaration and declaration.search(line)), bool(identifier and identifier.search(line)), folded in line.casefold(),
          len(terms.intersection(tokenize(line))), -index)
         for index, line in enumerate(lines)
     )
@@ -141,7 +144,11 @@ def _search(
         return documents[path]["body"]
 
     identifier = re.compile(rf"(?<!\w){re.escape(query)}(?!\w)") if query.isidentifier() else None
+    declaration = re.compile(
+        rf"\b(?:class|interface|struct|enum|trait|object|def|fun|fn|func|function|type)[ \t]+{re.escape(query)}(?!\w)"
+    ) if identifier else None
     exact_identifiers: set[str] = set()
+    declaration_matches: set[str] = set()
     average_length = total_length / count if count else 1.0
     results: list[dict[str, Any]] = []
     for path in candidate_paths:
@@ -154,6 +161,8 @@ def _search(
             body = body_for(path)
             if query in body and identifier.search(body):
                 exact_identifiers.add(path)
+                if metadata["kind"] == "source" and declaration and declaration.search(body):
+                    declaration_matches.add(path)
         for term, frequency in sorted(matched.items()):
             inverse_frequency = math.log1p((count - document_frequency[term] + 0.5) / (document_frequency[term] + 0.5))
             # Standard BM25 parameters; all file kinds share the same scoring.
@@ -165,13 +174,20 @@ def _search(
             "match_kind": match_kind, "matched_terms": sorted(matched), "score": round(score, 8),
         })
     priorities = {"exact_path": 0, "exact_filename": 1, "exact_stem": 2, "terms": 3}
+    archives = ("docs/evidence/", "docs/archive/")
+    if target.display_path != ".":
+        archives += tuple(f"{target.display_path}/{prefix}" for prefix in archives)
     results.sort(key=lambda result: (
-        priorities[result["match_kind"]], result["path"] not in exact_identifiers, -result["score"], result["path"],
+        priorities[result["match_kind"]], result["path"] not in exact_identifiers,
+        result["path"].startswith(archives),
+        result["path"] not in declaration_matches, -result["score"], result["path"],
     ))
     returned = results if limit < 0 else results[:limit]
     for result in returned:
         path = result["path"]
-        line_start, line_end, snippet = _snippet(body_for(path), terms, query, identifier)
+        line_start, line_end, snippet = _snippet(
+            body_for(path), terms, query, identifier, declaration if path in declaration_matches else None,
+        )
         result.update(line_start=line_start, line_end=line_end, snippet=snippet)
     partial = any(problem.code in {"source_unreadable", "source_changed_during_read", "source_directory_unreadable"} or problem.severity == "error" for problem in problems)
     return {

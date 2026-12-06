@@ -175,6 +175,17 @@ def test_cycle_is_diagnosed_without_creating_a_completion_gate(tmp_path: Path) -
     assert parse_frontmatter(prepare_task_finish(tmp_path, first).text)[0]["status"] == "done"
 
 
+def test_parent_check_reports_only_members_of_a_shared_cycle(tmp_path: Path) -> None:
+    from tests.repoctl.task_lifecycle_helpers import add_task, task_text
+
+    for task_id, parent in (("a", "b"), ("b", "c"), ("c", "b"), ("d", "a")):
+        add_task(tmp_path, f"{task_id}.md", task_text(task_id, parent=parent))
+    warnings = validate_tasks(load_tasks(tmp_path))
+    assert [(warning.code, warning.path) for warning in warnings] == [
+        ("parent_cycle", "docs/tasks/b.md"), ("parent_cycle", "docs/tasks/c.md"),
+    ]
+
+
 def test_duplicate_frontmatter_cannot_read_one_value_and_write_another() -> None:
     text = "---\nid: sample\nstatus: todo\nstatus: blocked\n---\nBody\n"
     with pytest.raises(RepoctlError) as error:
@@ -292,15 +303,17 @@ def test_id_lookup_consumes_only_unrelated_frontmatter(tmp_path: Path, monkeypat
     assert opened_positions == [len(header)]
 
 
-def test_finish_reports_missing_selected_identity_as_json(tmp_path: Path, capsys) -> None:
+@pytest.mark.parametrize(("command", "reference"), [
+    ("finish", "docs/tasks/no-id.md"), ("show", "no-id.md"), ("resume", "docs/tasks/no-id.md"),
+])
+def test_selected_document_requires_a_task_id(tmp_path: Path, capsys, command: str, reference: str) -> None:
     from tools.repoctl.cli import main
 
     path = tmp_path / "docs/tasks/no-id.md"
     path.parent.mkdir(parents=True)
     original = b"---\ntitle: Missing identity\nstatus: doing\n---\nKeep this body.\n"
     path.write_bytes(original)
-    assert main(["--workspace-root", str(tmp_path), "task", "finish",
-                 "docs/tasks/no-id.md", "--json"]) != 0
+    assert main(["--workspace-root", str(tmp_path), "task", command, reference, "--json"]) != 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False
     assert payload["problems"][0]["code"] == "missing_task_id"
@@ -315,6 +328,7 @@ def test_selected_task_reports_its_own_malformed_frontmatter_by_id(tmp_path: Pat
     with pytest.raises(RepoctlError) as error:
         resolve_task(tmp_path, task_id)
     assert error.value.code == "duplicate_frontmatter_key"
+    assert error.value.path == path.relative_to(tmp_path).as_posix()
 
 
 @pytest.mark.parametrize("operation", ["finish", "block", "cancel"])
@@ -347,6 +361,77 @@ def test_edit_preparation_keeps_selected_source_and_publish_rejects_concurrent_c
     assert error.value.code == "task_changed"
     assert path.read_bytes() == concurrent
     assert not (tmp_path / "docs/archive/tasks" / path.name).exists()
+
+
+def test_v1_workspace_protects_tasks_and_omits_unfilled_forms(tmp_path: Path, capsys) -> None:
+    from tests.repoctl.task_lifecycle_helpers import add_task, task_text
+    from tools.repoctl.cli import main
+
+    forms = [add_task(tmp_path, name, task_text("T-YYYYMMDDHHMMSSZ"))
+             for name in ("TEMPLATE.md", "PARENT_TEMPLATE.md")]
+    marker = tmp_path / "docs/template-contract.json"
+    marker.write_text(json.dumps({"schema": "agent-handoff-template.document-contract", "version": "1.0.0"}))
+    (tmp_path / "docs/repoctl.json").write_text(json.dumps({"task_lifecycle": "markdown"}))
+    assert load_tasks(tmp_path) == []
+    forms[1].write_text(task_text("authored-parent", body="## Handoff\nContinue here.\n"))
+    argv = ["--workspace-root", str(tmp_path), "task"]
+    assert main([*argv, "resume", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["handoff"] == "Continue here."
+    assert main([*argv, "show", "TEMPLATE.md", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["problems"][0]["code"] == "task_template_placeholder"
+    before = {path.name: path.read_bytes() for path in forms}
+    for command in (["create", "New Task"], ["finish", "authored-parent"]):
+        assert main([*argv, *command, "--json"]) == 2
+        error = json.loads(capsys.readouterr().out)["problems"][0]
+        assert (error["code"], error["path"]) == ("legacy_task_lifecycle", "docs/template-contract.json")
+    assert {path.name: path.read_bytes() for path in forms[0].parent.glob("*.md")} == before
+
+
+def test_unversioned_legacy_task_requires_its_own_runtime_only_while_managed(tmp_path: Path) -> None:
+    from tests.repoctl.task_lifecycle_helpers import add_task, task_text
+
+    task_id = "T-20261206120000Z"
+    path = add_task(tmp_path, task_id + "--review.md", task_text(task_id))
+    original = path.read_bytes()
+    state = path.parent / ".repoctl-state" / f"{task_id}.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"schema": "repoctl.task.state", "task_id": task_id, "initial": {}}))
+    edit = prepare_task_finish(tmp_path, task_id)
+    with pytest.raises(RepoctlError, match="docs/repoctl.json") as error:
+        apply_task_edit(tmp_path, edit)
+    assert error.value.path == state.relative_to(tmp_path).as_posix()
+    assert path.read_bytes() == original
+    state.unlink()
+
+    board = tmp_path / "docs/BOARD.md"
+    entry = "- " + path.relative_to(tmp_path).as_posix()
+    board.write_text(f"## Board\n\n{entry}\n")
+    with pytest.raises(RepoctlError) as error:
+        apply_task_edit(tmp_path, edit)
+    assert error.value.code == "legacy_task_lifecycle" and error.value.path == "docs/BOARD.md"
+    assert path.read_bytes() == original
+    board.write_text(f"## Board\n\n```text\n{entry}\n```\n")
+    apply_task_edit(tmp_path, edit)
+    assert resolve_task(tmp_path, task_id).status == "done"
+
+
+def test_converted_workspace_uses_markdown_and_preserves_old_records(tmp_path: Path) -> None:
+    from tests.repoctl.task_lifecycle_helpers import add_task, task_text
+
+    task_id = "T-20261206120000Z"
+    path = add_task(tmp_path, task_id + "--review.md", task_text(task_id))
+    state = path.parent / ".repoctl-state" / f"{task_id}.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"schema": "repoctl.task.state", "task_id": task_id}))
+    board = tmp_path / "docs/BOARD.md"
+    board.write_text(f"## Board\n\n- {path.relative_to(tmp_path)}\n")
+    original = {file: file.read_bytes() for file in (state, board)}
+    (tmp_path / "docs/repoctl.json").write_text(json.dumps({"task_lifecycle": "markdown"}))
+
+    apply_task_edit(tmp_path, prepare_task_finish(tmp_path, task_id, summary="Reviewed the result."))
+    assert resolve_task(tmp_path, task_id).status == "done"
+    assert "Reviewed the result" in path.read_text()
+    assert {file: file.read_bytes() for file in original} == original
 
 
 def test_authored_task_filename_has_no_special_template_semantics(tmp_path: Path) -> None:

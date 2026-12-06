@@ -38,11 +38,12 @@ def _emit(args: argparse.Namespace, data: Any, problems=(), warnings=(), *, text
         elif data:
             print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
         for p in [*errors, *warnings]:
-            print(f"{p.get('code', 'error')}: {p['message']}", file=sys.stderr)
+            where = f" [{p['path']}]" if p.get("path") else ""
+            print(f"{p.get('code', 'error')}{where}: {p['message']}", file=sys.stderr)
     code = int(bool(errors)) if exit_code is None else exit_code
     if hasattr(args, "_started") and args.command != "debug.summary":
-        from .debug import record_command
         try:
+            from .debug import record_command
             duration_ms = round((time.monotonic() - args._started) * 1000)
             record_command(_root(args), payload, exit_code=code, duration_ms=duration_ms, argv=args._argv)
         except Exception:
@@ -80,9 +81,15 @@ def cmd_check(args: argparse.Namespace) -> int:
     from .repositories import repo_check_problems, repo_layout
     from .tasks import load_tasks, validate_tasks
     root = _root(args)
-    tasks = load_tasks(root)
-    problems = [*validate_tasks(tasks), *repo_check_problems(root, repo_layout(root))]
-    return _emit(args, {"task_count": len(tasks)}, problems,
+    read_errors: list[Problem] = []
+    tasks = load_tasks(root, problems=read_errors)
+    try:
+        repo_problems = repo_check_problems(root, repo_layout(root))
+    except (RepoctlError, OSError, UnicodeError) as error:
+        read_errors.append(Problem.from_error(error))
+        repo_problems = []
+    problems = [*read_errors, *validate_tasks(tasks), *repo_problems]
+    return _emit(args, {"task_count": len(tasks)}, problems, exit_code=2 if read_errors else None,
                  text=f"Checked {len(tasks)} Task documents.")
 
 
@@ -116,15 +123,17 @@ def _task_row(task: Any) -> str:
 
 def cmd_task_list(args: argparse.Namespace) -> int:
     from .tasks import CLOSED_STATUSES, load_tasks
-    tasks = load_tasks(_root(args))
+    read_errors: list[Problem] = []
+    tasks = load_tasks(_root(args), problems=read_errors)
     if args.status is not None:
         tasks = [task for task in tasks if task.status == args.status]
     elif not args.all:
         tasks = [task for task in tasks if task.status not in CLOSED_STATUSES]
     if args.repo_id is not None:
         tasks = [task for task in tasks if task.repo_id == args.repo_id]
-    return _emit(args, {"tasks": [_task_data(task) for task in tasks]},
-                 text="\n".join(_task_row(task) for task in tasks) or "No Tasks.")
+    text = "\n".join(_task_row(task) for task in tasks) or ("No readable Tasks." if read_errors else "No Tasks.")
+    return _emit(args, {"tasks": [_task_data(task) for task in tasks]}, read_errors,
+                 text=text, exit_code=2 if read_errors else None)
 
 
 def cmd_task_show(args: argparse.Namespace) -> int:
@@ -140,19 +149,21 @@ def cmd_task_show(args: argparse.Namespace) -> int:
 
 
 def cmd_task_resume(args: argparse.Namespace) -> int:
+    from .knowledge_records import knowledge_for_task
     from .markdown import section_ranges
     from .tasks import OPEN_STATUSES, load_tasks, resolve_task, task_handoff_body
     root = _root(args)
     if args.task_id:
         task = resolve_task(root, args.task_id)
     else:
-        candidates = [task for task in load_tasks(root) if task.status in OPEN_STATUSES]
-        if len(candidates) != 1:
-            text = "No live Tasks."
-            if candidates and not args.json:
+        read_errors: list[Problem] = []
+        candidates = [task for task in load_tasks(root, problems=read_errors) if task.status in OPEN_STATUSES]
+        if len(candidates) != 1 or read_errors:
+            text = "Could not read all Tasks." if read_errors else "No live Tasks."
+            if candidates:
                 text = "Select a Task by ID.\n" + "\n".join(map(_task_row, candidates))
             return _emit(args, {"task": None, "candidates": [_task_data(task) for task in candidates]},
-                         text=text)
+                         read_errors, text=text, exit_code=2 if read_errors else None)
         task = candidates[0]
     warnings: list[Problem] = []
     try:
@@ -168,15 +179,24 @@ def cmd_task_resume(args: argparse.Namespace) -> int:
         reason = task.blocked_reason
         data["blocked_reason"] = reason
         heading += f"\nBlocked: {reason}" if reason else "\nBlocked"
+    if args.full and not args.json:
+        return _emit(args, data, warnings=warnings, text=task.source_text, verbatim=True)
+    knowledge, issues = knowledge_for_task(root, task_id=task.id, repo_id=task.repo_id,
+                                           context=f"{task.title}\n{handoff or ''}")
+    data["knowledge"] = knowledge
+    warnings.extend(issues)
     if args.json:
         if not args.full:
             headings = Counter(section.heading for section in section_ranges(task.body))
             data["sections"] = [name.removeprefix("## ") for name, count in headings.items()
                                 if count == 1 and not (name == "## Handoff" and handoff)]
         return _emit(args, data, warnings=warnings)
-    if args.full:
-        return _emit(args, data, warnings=warnings, text=task.source_text, verbatim=True)
-    return _emit(args, data, text=f"{heading}\n\n{handoff or task.body}")
+    text = f"{heading}\n\n{handoff or task.body}"
+    if knowledge["records"]:
+        lines = [f"- {entry['id']} ({entry['path']}): {entry['claim']}{'…' if entry['claim_truncated'] else ''}"
+                 for entry in knowledge["records"]]
+        text += "\n\nKnowledge\n" + "\n".join(lines)
+    return _emit(args, data, warnings=warnings, text=text)
 
 
 def cmd_task_create(args: argparse.Namespace) -> int:
@@ -184,6 +204,9 @@ def cmd_task_create(args: argparse.Namespace) -> int:
     root = _root(args)
     body = _read_authored_text(root, args.body_file) if args.body_file else None
     with repoctl_lock(root):
+        if args.repo_id:
+            from .repositories import registered_repo_target
+            registered_repo_target(root, args.repo_id)
         edit = prepare_task_create(title=args.title, slug=args.slug, area=args.area, owner=args.owner,
                                    parent=args.parent, repo_ref=args.repo_ref, repo_id=args.repo_id,
                                    depends_on=args.depends_on, body=body, start=args.start)
@@ -281,16 +304,22 @@ def cmd_graph_build(args: argparse.Namespace) -> int:
     return _emit(args, data, problems)
 
 
-def cmd_graph_query(args: argparse.Namespace) -> int:
-    from .graph import query_graph
-    from .graph_store import graph_materialization_freshness, load_materialized_graph
+def _graph_for_query(args: argparse.Namespace):
+    from .graph_store import load_materialized_graph
     root = _root(args)
     target = _target(root, args)
-    snapshot, problems, meta = load_materialized_graph(root, target=target)
-    if snapshot is None or any(p.severity == "error" for p in problems):
+    snapshot, problems, meta = load_materialized_graph(root, target=target, with_freshness=True)
+    problems.extend(Problem(**item) for item in meta.pop("freshness_problems", []))
+    return target, snapshot, problems, meta
+
+
+def cmd_graph_query(args: argparse.Namespace) -> int:
+    from .graph import query_graph
+    from .knowledge_records import observe_graph_knowledge
+    target, snapshot, problems, meta = _graph_for_query(args)
+    if snapshot is None:
         return _emit(args, {"result": None, **meta}, problems)
-    freshness, freshness_problems = graph_materialization_freshness(root, target=target, snapshot=snapshot)
-    problems.extend(freshness_problems)
+    freshness = meta["freshness"]
     if any(p.severity == "error" for p in problems):
         return _emit(args, {"result": None, "freshness": freshness}, problems)
     keys = ("file", "import_ref", "symbol", "callers_of", "callees_of", "impact_file",
@@ -298,9 +327,12 @@ def cmd_graph_query(args: argparse.Namespace) -> int:
     result, query_problems = query_graph(snapshot,
                                         **{key: getattr(args, key) for key in keys})
     problems.extend(query_problems)
+    if result:
+        live_warnings = observe_graph_knowledge(_root(args), result.get("nodes", []))
+        result["warnings"] = [*result.get("warnings", []), *(issue.to_dict() for issue in live_warnings)]
     warnings = list((result or {}).get("warnings", []))
     if freshness.get("status") == "stale":
-        warnings.append({"code": "graph_snapshot_stale", "message": "Sources changed since Graph was built; rebuild to refresh relations."})
+        warnings.append({"code": "graph_snapshot_stale", "message": f"Sources changed since Graph was built; run {freshness['refresh_command']}"})
     data = {"result": result,
             "query_status": (result or {}).get("query_status", "unavailable"),
             "repository": target.to_dict(), "snapshot_digest": snapshot.snapshot_digest,
@@ -311,15 +343,11 @@ def cmd_graph_query(args: argparse.Namespace) -> int:
 
 
 def cmd_graph_workflow(args: argparse.Namespace) -> int:
-    from .graph_store import graph_materialization_freshness, load_materialized_graph
     from .graph_workflow import query_graph_workflow
-    root = _root(args)
-    target = _target(root, args)
-    snapshot, problems, meta = load_materialized_graph(root, target=target)
+    target, snapshot, problems, meta = _graph_for_query(args)
     if snapshot is None:
         return _emit(args, {"result": None, **meta}, problems)
-    freshness, freshness_problems = graph_materialization_freshness(root, target=target, snapshot=snapshot)
-    problems.extend(freshness_problems)
+    freshness = meta["freshness"]
     if any(p.severity == "error" for p in problems):
         return _emit(args, {"result": None, "freshness": freshness}, problems)
     result = query_graph_workflow(snapshot, target=target, route=args.route or "",
@@ -348,23 +376,27 @@ def cmd_knowledge(args: argparse.Namespace) -> int:
     root = _root(args)
     repo_id = args.repo_id or ""
     operation = args.command.split(".")[-1]
+    query_scope = repo_id if args.repo_id or args.workspace else None
     warnings: list[Any] = []
     if operation == "add":
         claim = _read_note_arg(root, args.claim, args.claim_file)
         reason = _read_note_arg(root, args.reason, args.reason_file)
         with repoctl_lock(root):
+            if repo_id:
+                from .repositories import registered_repo_target
+                registered_repo_target(root, repo_id)
             data, problems, warnings = add_knowledge_record(
                 root, repo_id=repo_id, kind=args.kind, claim=claim, reason=reason,
                 sources=args.source, applies_to=args.applies_to, replaces=args.replaces, author=args.author)
     elif operation == "show":
-        data, problems = show_knowledge_record(root, record_id=args.record_id, repo_id=repo_id)
+        data, problems = show_knowledge_record(root, record_id=args.record_id, repo_id=query_scope)
     elif operation == "check":
-        data, problems = check_knowledge_records(root, repo_id=repo_id)
+        data, problems = check_knowledge_records(root, repo_id=query_scope)
     elif operation == "query":
-        data, problems, warnings = query_knowledge_records(root, repo_id=repo_id, query=args.query,
+        data, problems, warnings = query_knowledge_records(root, repo_id=query_scope, query=args.query,
                 include_superseded=args.include_superseded, limit=args.limit)
     else:
-        data = knowledge_status(root, repo_id=repo_id)
+        data = knowledge_status(root, repo_id=query_scope)
         problems = data.pop("problems", [])
     return _emit(args, data, problems, warnings)
 
@@ -530,10 +562,12 @@ def main(argv: list[str] | None = None) -> int:
             parser.print_help()
             return 0
         return args.func(args)
+    except ModuleNotFoundError as error:
+        if error.name not in {"markdown_it", "mdurl"}:
+            raise
+        runtime = Path(__file__).resolve().parents[2]
+        message = f"Missing runtime dependency {error.name}. Run 'uv sync --locked --no-dev' in {runtime}."
+        return _emit(args, {}, [Problem("error", "runtime_dependency_missing", message)], exit_code=2)
     except (RepoctlError, OSError, UnicodeError, ValueError) as error:
-        code = getattr(error, "code", "io_error" if isinstance(error, OSError) else "invalid_input")
         args.command = getattr(error, "command", "") or args.command
-        problem = {"severity": "error", "code": code, "message": str(error)}
-        if getattr(error, "path", None):
-            problem["path"] = error.path
-        return _emit(args, {}, [problem], exit_code=2)
+        return _emit(args, {}, [Problem.from_error(error)], exit_code=2)

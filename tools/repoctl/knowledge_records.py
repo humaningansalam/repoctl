@@ -8,10 +8,12 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import uuid4
 
-from .io import Problem, atomic_write
+from .io import Problem, RepoctlError, atomic_write
+from .markdown import parse_frontmatter, section_body
 from .repositories import (
     resolve_repo_selector_path,
     RepoSelectorStatus,
+    repo_layout,
 )
 
 
@@ -27,11 +29,56 @@ def _workspace_path(root: Path, value: str) -> Path:
     return path
 
 
+def _completed_task_claims(
+    root: Path, scopes: set[str] | None, record_ids: set[str] | None, problems: list[Problem],
+) -> list[dict[str, Any]]:
+    """Read the author's Knowledge section directly from a completed Task."""
+    claims: list[dict[str, Any]] = []
+    for folder in (root / "docs/tasks", root / "docs/archive/tasks"):
+        for path in sorted(folder.glob("*.md")):
+            relative = path.relative_to(root).as_posix()
+            try:
+                path.resolve().relative_to(root.resolve())
+                if path.is_symlink():
+                    raise ValueError("Task document is a symlink")
+                if not path.is_file():
+                    continue
+                raw = path.read_bytes()
+                if b"Knowledge" not in raw:
+                    continue
+                fields, body = parse_frontmatter(raw.decode("utf-8"))
+                task_id, scope = str(fields.get("id") or ""), str(fields.get("repo_id") or "")
+                if fields.get("status") != "done" or not task_id or (scopes is not None and scope not in scopes):
+                    continue
+                record_id = "K-task-" + hashlib.sha256(task_id.encode()).hexdigest()[:24]
+                if record_ids is not None and record_id not in record_ids:
+                    continue
+                claim = section_body(body, "Knowledge")
+                if not claim.strip():
+                    continue
+                digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+                claims.append({
+                    "id": record_id, "repo_id": scope, "claim": claim, "task_id": task_id,
+                    "recorded_at": str(fields.get("completed_at") or fields.get("created") or ""),
+                    "source_refs": [{"path": relative, "content_sha256": digest}],
+                    "_content_sha256": digest, "_path": relative,
+                })
+            except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
+                if isinstance(exc, RepoctlError) and exc.code == "missing_section":
+                    continue
+                problems.append(Problem("error", "knowledge_task_unreadable", str(exc), relative))
+    return claims
+
+
 def _read_records(
-    root: Path, *, repo_id: str, record_ids: set[str] | None = None
+    root: Path, *, repo_id: str | None, record_ids: set[str] | None = None,
+    include_workspace: bool = False, include_tasks: bool = True,
 ) -> tuple[list[dict[str, Any]], list[Problem]]:
     records: list[dict[str, Any]] = []
     problems: list[Problem] = []
+    scopes = None if repo_id is None else {repo_id}
+    if scopes is not None and include_workspace:
+        scopes.add("")
     for path in sorted((root / RECORDS_DIR).glob("*.json")):
         if record_ids is not None and path.stem not in record_ids:
             continue
@@ -42,7 +89,7 @@ def _read_records(
             record = json.loads(content)
             if not isinstance(record, dict):
                 raise ValueError("record must be an object")
-            if str(record.get("repo_id") or "") != repo_id:
+            if scopes is not None and str(record.get("repo_id") or "") not in scopes:
                 continue
             if record.get("id") != path.stem:
                 raise ValueError("record ID does not match its filename")
@@ -74,21 +121,35 @@ def _read_records(
             ):
                 raise ValueError("record replaces must be a list of IDs")
             record["_content_sha256"] = "sha256:" + hashlib.sha256(content).hexdigest()
+            record["_path"] = relative
             records.append(record)
         except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
             problems.append(
                 Problem("error", "knowledge_record_unreadable", str(exc), relative)
             )
+    if include_tasks and (record_ids is None or any(key.startswith("K-task-") for key in record_ids)):
+        claims = _completed_task_claims(root, scopes, record_ids, problems)
+        if claims:
+            by_id = {record["id"]: record for record in records}
+            ambiguous: set[str] = set()
+            for claim in claims:
+                key = claim["id"]
+                if key in by_id:
+                    ambiguous.add(key)
+                    problems.append(Problem("error", "duplicate_knowledge_id",
+                                            "Multiple documents provide this Knowledge ID", claim["_path"]))
+                by_id[key] = claim
+            records = [record for key, record in by_id.items() if key not in ambiguous]
     return records, problems
 
 
 def _superseded_ids(records: list[dict[str, Any]]) -> set[str]:
-    present = {str(record["id"]) for record in records}
+    present = {(str(record.get("repo_id") or ""), str(record["id"])) for record in records}
     return {
         str(value)
         for record in records
         for value in record.get("replaces", [])
-        if str(value) in present
+        if (str(record.get("repo_id") or ""), str(value)) in present
     }
 
 
@@ -242,7 +303,7 @@ def _source_problems(record: dict[str, Any]) -> list[Problem]:
     ]
 
 
-def knowledge_status(root: Path, *, repo_id: str) -> dict[str, Any]:
+def knowledge_status(root: Path, *, repo_id: str | None) -> dict[str, Any]:
     records, problems = _read_records(root, repo_id=repo_id)
     superseded = _superseded_ids(records)
     return {
@@ -257,7 +318,7 @@ def knowledge_status(root: Path, *, repo_id: str) -> dict[str, Any]:
 
 
 def show_knowledge_record(
-    root: Path, *, record_id: str, repo_id: str
+    root: Path, *, record_id: str, repo_id: str | None
 ) -> tuple[dict[str, Any], list[Problem]]:
     records, problems = _read_records(root, repo_id=repo_id)
     superseded = _superseded_ids(records)
@@ -270,7 +331,7 @@ def show_knowledge_record(
                     status="superseded" if record_id in superseded else "active",
                     observe_sources=True,
                 ),
-                "path": (RECORDS_DIR / f"{record_id}.json").as_posix(),
+                "path": record["_path"],
             }, problems
     return {}, [
         *problems,
@@ -284,7 +345,7 @@ def show_knowledge_record(
 
 
 def check_knowledge_records(
-    root: Path, *, repo_id: str
+    root: Path, *, repo_id: str | None
 ) -> tuple[dict[str, Any], list[Problem]]:
     records, problems = _read_records(root, repo_id=repo_id)
     superseded = _superseded_ids(records)
@@ -308,14 +369,17 @@ def check_knowledge_records(
 def query_knowledge_records(
     root: Path,
     *,
-    repo_id: str,
+    repo_id: str | None,
     query: str,
     include_superseded: bool = False,
     limit: int = 10,
 ) -> tuple[dict[str, Any], list[Problem], list[Problem]]:
     records, problems = _read_records(root, repo_id=repo_id)
     superseded = _superseded_ids(records)
-    terms = tuple(dict.fromkeys(re.findall(r"[\w./-]+", query.casefold())))
+    needle = query.strip().casefold()
+    terms = list(dict.fromkeys(re.findall(r"[\w./-]+", needle)))
+    if needle and not re.search(r"\w", needle):
+        terms = [needle]
     ranked: list[tuple[bool, list[str], dict[str, Any]]] = []
     for record in records:
         if not include_superseded and record["id"] in superseded:
@@ -330,7 +394,7 @@ def query_knowledge_records(
         ]
         text = "\n".join([*fields, *paths]).casefold()
         matched_terms = [term for term in terms if term in text]
-        exact_match = bool(query.strip()) and query.strip().casefold() in fields[:2]
+        exact_match = bool(needle) and needle in fields[:2]
         if terms and not matched_terms:
             continue
         ranked.append((exact_match, matched_terms, record))
@@ -348,6 +412,7 @@ def query_knowledge_records(
         warnings.extend(_source_problems(public))
         results.append({
             "record": public,
+            "path": record["_path"],
             "exact_match": exact_match,
             "matched_terms": matched_terms,
         })
@@ -362,10 +427,62 @@ def query_knowledge_records(
     }, problems, warnings
 
 
+def knowledge_for_task(
+    root: Path, *, task_id: str, repo_id: str, context: str,
+) -> tuple[dict[str, Any], list[Problem]]:
+    """Offer a small, scoped reading list while keeping Task selection independent."""
+    warnings: list[Problem] = []
+    if not repo_id:
+        try:
+            targets = repo_layout(root).targets
+            if len(targets) == 1:
+                repo_id = targets[0].id
+        except (RepoctlError, OSError, UnicodeError) as exc:
+            warnings.append(Problem("warning", "knowledge_scope_unavailable", str(exc)))
+    records, problems = _read_records(root, repo_id=repo_id, include_workspace=True)
+    warnings.extend(Problem("warning", p.code, p.message, p.path) for p in problems)
+    superseded = _superseded_ids(records)
+    active = [r for r in records if r["id"] not in superseded and r.get("task_id") != task_id]
+    terms = set(re.findall(r"[\w./-]{2,}", context.casefold()))
+
+    def priority(record: dict[str, Any]) -> tuple[int, str, str]:
+        paths = record.get("applies_to", {}).get("paths", [])
+        claim_and_paths = " ".join([record["claim"], *paths]).casefold()
+        common = terms.intersection(re.findall(r"[\w./-]{2,}", claim_and_paths))
+        stamp = re.sub(r"\D", "", str(record.get("recorded_at") or ""))[:14]
+        return len(common), stamp, record["id"]
+
+    active.sort(key=priority, reverse=True)
+    selected = []
+    for record in active[:5]:
+        public = _public_record(root, record, status="active", observe_sources=True)
+        warnings.extend(_source_problems(public))
+        claim = record["claim"]
+        selected.append({"id": record["id"], "repo_id": record.get("repo_id", ""),
+                         "path": record["_path"], "claim": claim[:400], "claim_truncated": len(claim) > 400})
+    return {"repo_id": repo_id, "available_count": len(active), "records": selected,
+            "truncated": len(active) > len(selected)}, warnings
+
+
+def observe_graph_knowledge(root: Path, nodes: list[dict[str, Any]]) -> list[Problem]:
+    """Check citations on returned nodes against today's workspace, outside the stored snapshot."""
+    warnings: list[Problem] = []
+    for node in nodes:
+        if node.get("kind") == "knowledge":
+            facts = node.get("facts", {})
+            record = facts.get("record", {})
+            observed = {**record, "source_statuses": _source_statuses(root, record)}
+            node["facts"] = {**facts, "record": observed}
+            warnings.extend(_source_problems(observed))
+    return warnings
+
+
 def knowledge_records_for_graph(
     root: Path, *, repo_id: str
 ) -> tuple[list[dict[str, Any]], list[Problem]]:
-    records, problems = _read_records(root, repo_id=repo_id)
+    # A Task section has no declared file applicability; Graph consumes the
+    # standalone records whose changes it tracks in its materialization.
+    records, problems = _read_records(root, repo_id=repo_id, include_tasks=False)
     superseded = _superseded_ids(records)
     return [
         _public_record(root, record, status="active", observe_sources=False)

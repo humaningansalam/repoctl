@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ INDEX_VERSION = 1
 _TERM_BATCH_CHARS = 64 * 1024
 _TERM_SEPARATOR = re.compile(rf"[\s{re.escape(string.punctuation)}]")
 _WORD = re.compile(r"[^\W_]+")
+_ASCII_WORD = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]*[a-z0-9]+|[A-Z]+")
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,9 @@ def _split_camel_case(text: str) -> str:
 
 def tokenize(text: str) -> list[str]:
     """Unicode words, with snake_case and CamelCase identifier boundaries."""
+    if text.isascii():
+        # Consume ASCII camel-case runs directly, without constructing two expanded copies.
+        return list(map(str.lower, _ASCII_WORD.findall(text)))
     return _WORD.findall(_split_camel_case(text).casefold())
 
 
@@ -99,7 +104,9 @@ def _is_record_path(path: str) -> bool:
     return (
         ".repoctl-state" in parts
         or path == "docs/BOARD.md"
-        or (parts[:2] == ("docs", "evidence") and relative.match("docs/tasks/T-*.md"))
+        or (parts[:2] == ("docs", "evidence") and (
+            relative.match("docs/tasks/*.md") or relative.match("docs/archive/tasks/*.md")
+        ))
         or path.startswith(("docs/tasks/", "docs/archive/tasks/", "docs/archive/task-evidence/", "docs/knowledge/"))
     )
 
@@ -175,10 +182,24 @@ def file_signature(path: Path) -> str:
     ))
 
 
+def _read_text_candidate(path: Path) -> bytes:
+    with path.open("rb") as stream:
+        prefix = stream.read(8192)
+        if len(prefix) < 8192 or b"\x00" in prefix:
+            return prefix
+        try:
+            # A character can straddle the probe boundary in a valid UTF-8 document.
+            codecs.utf_8_decode(prefix, "strict", False)
+        except UnicodeDecodeError:
+            return prefix
+        stream.seek(0)
+        return stream.read()
+
+
 def read_source(source: SourceFile) -> tuple[SourceText | None, dict[str, str] | None, Problem | None]:
     try:
         before = file_signature(source.absolute_path)
-        raw = source.absolute_path.read_bytes()
+        raw = _read_text_candidate(source.absolute_path)
         after = file_signature(source.absolute_path)
     except OSError as exc:
         return None, {"path": source.path, "reason": "unreadable"}, Problem(

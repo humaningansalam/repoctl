@@ -156,12 +156,12 @@ def _source_line_offsets(text: str) -> list[int]:
     return offsets
 
 
-def _document_ranges(text: str) -> tuple[list[tuple[str, int, int]], list[tuple[int, int]]]:
+def _document_ranges(text: str) -> tuple[list[tuple[str, int, int]], list[tuple[int, int, int]]]:
     """Use parsed block structure only; all returned ranges address the source."""
     offsets = _source_line_offsets(text)
     tokens = _MARKDOWN.parse(text)
     headings: list[tuple[str, int, int]] = []
-    items: list[tuple[int, int]] = []
+    items: list[tuple[int, int, int]] = []
     for index, token in enumerate(tokens):
         if token.map is None:
             continue
@@ -169,7 +169,7 @@ def _document_ranges(text: str) -> tuple[list[tuple[str, int, int]], list[tuple[
         if token.type == "heading_open" and token.tag == "h2" and token.level == 0:
             headings.append(("## " + _heading_label(tokens[index + 1]), start, end))
         elif token.type == "list_item_open" and token.level == 1 and token.markup in {"-", "+", "*"}:
-            items.append((start, end))
+            items.append((start, end, token.map[0] + 1))
     return headings, items
 
 
@@ -181,8 +181,8 @@ def section_ranges(text: str) -> list[SectionRange]:
     ]
 
 
-def bullet_item_ranges(text: str) -> list[tuple[int, int]]:
-    """Return source ranges for document-level bullet items and their contents."""
+def bullet_item_ranges(text: str) -> list[tuple[int, int, int]]:
+    """Return start offset, end offset, and first line for each document-level bullet."""
     _headings, items = _document_ranges(text)
     return items
 

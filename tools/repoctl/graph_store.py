@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
 import sys
@@ -404,7 +405,6 @@ def collect_graph_inputs(
 ) -> tuple[
     tuple[list[CodeIndexEntry], list[Problem], dict[str, Any]],
     list[CodeIndexEntry],
-    tuple[list[ImportResolution], dict[str, object]],
     dict[str, Any],
     dict[str, Any],
     list[Problem],
@@ -457,7 +457,6 @@ def collect_graph_inputs(
     )
     entries, _problems, _meta = index_result
     provider_entries = semantic_provider_entries(entries)
-    import_result = resolve_code_imports(provider_entries, repo=target.root_path)
     inventory_records = [
         {
             "path": entry.path,
@@ -530,7 +529,7 @@ def collect_graph_inputs(
             if key not in {"file_records", "knowledge_input_records"}
         }
     )
-    return index_result, provider_entries, import_result, state, {
+    return index_result, provider_entries, state, {
         "changed_paths": sorted(changed_paths),
         "full_reindex": full_reindex,
     }, knowledge_problems
@@ -549,7 +548,7 @@ def _state_path_label(root: Path, path: Path) -> str:
 
 
 
-def _read_materialization_json(root: Path, path: Path) -> tuple[dict[str, Any] | None, str, Problem | None]:
+def _read_materialization_json(root: Path, path: Path, target: RepoTarget) -> tuple[dict[str, Any] | None, str, Problem | None]:
     if not path.exists():
         return None, "missing", None
     try:
@@ -567,14 +566,14 @@ def _read_materialization_json(root: Path, path: Path) -> tuple[dict[str, Any] |
         return None, "invalid", Problem(
             "error",
             "graph_materialization_invalid",
-            f"materialized Graph state is not valid JSON: {exc}",
+            f"materialized Graph state is not valid JSON: {exc}; run {_graph_build_command(root, target)} --rebuild",
             _state_path_label(root, path),
         )
     if not isinstance(data, dict):
         return None, "invalid", Problem(
             "error",
             "graph_materialization_invalid",
-            "materialized Graph state must be a JSON object",
+            f"materialized Graph state must be a JSON object; run {_graph_build_command(root, target)} --rebuild",
             _state_path_label(root, path),
         )
     return data, "valid", None
@@ -900,8 +899,9 @@ def _snapshot_from_dict(data: dict[str, Any]) -> GraphSnapshot | None:
     return snapshot if snapshot.snapshot_digest == str(data.get("snapshot_digest") or "") else None
 
 
-def _graph_build_command(target: RepoTarget) -> str:
-    return f"repoctl graph build --repo-id {target.id}"
+def _graph_build_command(root: Path, target: RepoTarget) -> str:
+    launcher = Path(__file__).resolve().parents[2] / "scripts/repoctl"
+    return shlex.join([str(launcher), "--workspace-root", str(root.resolve()), "graph", "build", "--repo-id", target.id])
 
 
 def _validate_materialization_state(
@@ -916,7 +916,7 @@ def _validate_materialization_state(
         return Problem(
             "error",
             "graph_materialization_schema_mismatch",
-            f"materialized Graph schema is incompatible; run {_graph_build_command(target)} --rebuild",
+            f"materialized Graph schema is incompatible; run {_graph_build_command(root, target)} --rebuild",
             _state_path_label(root, state_dir),
         ), "incompatible"
     expected_input_digest = digest_data(
@@ -930,14 +930,14 @@ def _validate_materialization_state(
         return Problem(
             "error",
             "graph_materialization_invalid",
-            f"materialized Graph manifest input digest is invalid; run {_graph_build_command(target)} --rebuild",
+            f"materialized Graph manifest input digest is invalid; run {_graph_build_command(root, target)} --rebuild",
             _state_path_label(root, state_dir / "manifest.json"),
         ), "invalid"
     if str(manifest.get("snapshot_digest") or "") != snapshot.snapshot_digest:
         return Problem(
             "error",
             "graph_materialization_incomplete",
-            f"materialized Graph manifest and snapshot do not match; run {_graph_build_command(target)} --rebuild",
+            f"materialized Graph manifest and snapshot do not match; run {_graph_build_command(root, target)} --rebuild",
             _state_path_label(root, state_dir),
         ), "incomplete"
     expected_repository = target.to_dict()
@@ -946,7 +946,7 @@ def _validate_materialization_state(
         return Problem(
             "error",
             "graph_materialization_repository_mismatch",
-            f"materialized Graph belongs to a different repository identity; run {_graph_build_command(target)} --rebuild",
+            f"materialized Graph belongs to a different repository identity; run {_graph_build_command(root, target)} --rebuild",
             _state_path_label(root, state_dir),
         ), "repository_mismatch"
     return None, "materialized"
@@ -958,10 +958,14 @@ def _read_graph_artifacts(
     target: RepoTarget,
     state_root: Path | None = None,
     require_provider_results: bool = True,
+    snapshot: GraphSnapshot | None = None,
 ) -> tuple[_MaterializedGraph | None, list[Problem], str]:
     state_dir = _state_dir(root, target, state_root=state_root)
-    manifest_data, manifest_status, manifest_problem = _read_materialization_json(root, state_dir / "manifest.json")
-    snapshot_data, snapshot_status, snapshot_problem = _read_materialization_json(root, state_dir / "snapshot.json")
+    manifest_data, manifest_status, manifest_problem = _read_materialization_json(root, state_dir / "manifest.json", target)
+    snapshot_data, snapshot_status, snapshot_problem = (
+        _read_materialization_json(root, state_dir / "snapshot.json", target)
+        if snapshot is None else (None, "valid", None)
+    )
     read_problems = [problem for problem in (manifest_problem, snapshot_problem) if problem is not None]
     if read_problems:
         status = "unavailable" if any(problem.code == "graph_materialization_unavailable" for problem in read_problems) else "invalid"
@@ -972,30 +976,32 @@ def _read_graph_artifacts(
                 Problem(
                     "error",
                     "graph_materialization_incomplete",
-                    f"materialized Graph state is incomplete; run {_graph_build_command(target)} --rebuild",
+                    f"materialized Graph state is incomplete; run {_graph_build_command(root, target)} --rebuild",
                     _state_path_label(root, state_dir),
                 )
             ], "incomplete"
         return None, [
-            Problem("error", "graph_snapshot_missing", f"materialized Graph is missing; run {_graph_build_command(target)}", target.display_path)
+            Problem("error", "graph_snapshot_missing", f"materialized Graph is missing; run {_graph_build_command(root, target)}", target.display_path)
         ], "missing"
     if manifest_status == "missing" or snapshot_status == "missing":
         return None, [
             Problem(
                 "error",
                 "graph_materialization_incomplete",
-                f"materialized Graph state is incomplete; run {_graph_build_command(target)} --rebuild",
+                f"materialized Graph state is incomplete; run {_graph_build_command(root, target)} --rebuild",
                 _state_path_label(root, state_dir),
             )
         ], "incomplete"
-    assert manifest_data is not None and snapshot_data is not None
-    snapshot = _snapshot_from_dict(snapshot_data)
+    assert manifest_data is not None
+    if snapshot is None:
+        assert snapshot_data is not None
+        snapshot = _snapshot_from_dict(snapshot_data)
     if snapshot is None:
         return None, [
             Problem(
                 "error",
                 "graph_materialization_invalid",
-                f"materialized Graph snapshot is invalid; run {_graph_build_command(target)} --rebuild",
+                f"materialized Graph snapshot is invalid; run {_graph_build_command(root, target)} --rebuild",
                 _state_path_label(root, state_dir / "snapshot.json"),
             )
         ], "invalid"
@@ -1031,7 +1037,7 @@ def _read_graph_artifacts(
             Problem(
                 "warning",
                 "graph_provider_artifacts_unavailable",
-                "provider artifacts are unavailable; stored Graph relations remain readable but semantic freshness is partial",
+                f"provider artifacts are unavailable; semantic freshness is partial; run {_graph_build_command(root, target)} --rebuild",
                 problem.path,
                 cause_code=problem.code,
             )
@@ -1077,6 +1083,8 @@ def load_materialized_graph(
             provider_results=materialized.provider_results,
             component_manifest_registry=DEFAULT_COMPONENT_MANIFEST_REGISTRY,
         )
+        if freshness["status"] == "stale":
+            freshness["refresh_command"] = _graph_build_command(root, target)
         meta["freshness"] = freshness
         meta["freshness_problems"] = [problem.to_dict() for problem in freshness_problems]
     return materialized.snapshot, problems, meta
@@ -1090,65 +1098,21 @@ def graph_materialization_freshness(
     snapshot: GraphSnapshot | None = None,
     component_manifest_registry: ComponentManifestRegistry = DEFAULT_COMPONENT_MANIFEST_REGISTRY,
 ) -> tuple[dict[str, Any], list[Problem]]:
-    state_dir = _state_dir(root, target, state_root=state_root)
-    provider_results: dict[str, SemanticProviderResult]
-    provider_advisories: list[Problem] = []
-    if snapshot is None:
-        materialized, load_problems, status = _read_graph_artifacts(root, target=target, state_root=state_root)
-        if materialized is None:
-            return {"status": status, "changed_paths": []}, load_problems
-        manifest = materialized.manifest
-        snapshot = materialized.snapshot
-        provider_results = materialized.provider_results
-    else:
-        manifest, manifest_status, manifest_problem = _read_materialization_json(root, state_dir / "manifest.json")
-        if manifest_problem is not None:
-            return {"status": manifest_status, "changed_paths": []}, [manifest_problem]
-        if manifest is None:
-            return {"status": "incomplete", "changed_paths": []}, [
-                Problem(
-                    "error",
-                    "graph_materialization_incomplete",
-                    f"materialized Graph state is incomplete; run {_graph_build_command(target)} --rebuild",
-                    _state_path_label(root, state_dir),
-                )
-            ]
-        validation_problem, status = _validate_materialization_state(
-            root,
-            target=target,
-            state_dir=state_dir,
-            manifest=manifest,
-            snapshot=snapshot,
-        )
-        if validation_problem is not None:
-            return {"status": status, "changed_paths": []}, [validation_problem]
-        provider_results, provider_problems = _read_provider_results(
-            root,
-            target=target,
-            state_dir=state_dir,
-            manifest=manifest,
-        )
-        provider_advisories = [
-            Problem(
-                "warning",
-                "graph_provider_artifacts_unavailable",
-                "provider artifacts are unavailable; semantic relations are conservatively stale until Graph refresh",
-                problem.path,
-                cause_code=problem.code,
-            )
-            for problem in provider_problems
-        ]
-        if provider_problems:
-            provider_results = {}
+    materialized, advisories, status = _read_graph_artifacts(
+        root, target=target, state_root=state_root, snapshot=snapshot,
+        require_provider_results=snapshot is None,
+    )
+    if materialized is None:
+        return {"status": status, "changed_paths": []}, advisories
     freshness, observed_problems = _observed_graph_freshness(
         root,
         target=target,
-        snapshot=snapshot,
-        manifest=manifest,
-        provider_results=provider_results,
+        snapshot=materialized.snapshot,
+        manifest=materialized.manifest,
+        provider_results=materialized.provider_results,
         component_manifest_registry=component_manifest_registry,
     )
-    return freshness, [*provider_advisories, *observed_problems]
+    return freshness, [*advisories, *observed_problems]
 
 
 def _observed_graph_freshness(
@@ -1598,14 +1562,14 @@ def _read_provider_results(
             Problem(
                 "error",
                 "graph_materialization_incomplete",
-                f"materialized Graph provider cache set is incomplete; run {_graph_build_command(target)} --rebuild",
+                f"materialized Graph provider cache set is incomplete; run {_graph_build_command(root, target)} --rebuild",
                 _state_path_label(root, state_dir / "providers"),
             )
         ]
     results: dict[str, SemanticProviderResult] = {}
     for provider in PROVIDER_LANGUAGES:
         path = state_dir / "providers" / f"{provider}.json"
-        data, status, read_problem = _read_materialization_json(root, path)
+        data, status, read_problem = _read_materialization_json(root, path, target)
         if read_problem is not None:
             return {}, [read_problem]
         if data is None or status == "missing":
@@ -1613,7 +1577,7 @@ def _read_provider_results(
                 Problem(
                     "error",
                     "graph_materialization_incomplete",
-                    f"materialized Graph provider cache is missing; run {_graph_build_command(target)} --rebuild",
+                    f"materialized Graph provider cache is missing; run {_graph_build_command(root, target)} --rebuild",
                     _state_path_label(root, path),
                 )
             ]
@@ -1622,7 +1586,7 @@ def _read_provider_results(
                 Problem(
                     "error",
                     "graph_materialization_invalid",
-                    f"materialized Graph provider cache is invalid; run {_graph_build_command(target)} --rebuild",
+                    f"materialized Graph provider cache is invalid; run {_graph_build_command(root, target)} --rebuild",
                     _state_path_label(root, path),
                 )
             ]
@@ -1632,7 +1596,7 @@ def _read_provider_results(
                 Problem(
                     "error",
                     "graph_materialization_invalid",
-                    f"materialized Graph provider cache is invalid; run {_graph_build_command(target)} --rebuild",
+                    f"materialized Graph provider cache is invalid; run {_graph_build_command(root, target)} --rebuild",
                     _state_path_label(root, path),
                 )
             ]
@@ -1682,7 +1646,7 @@ def materialize_graph(
             previous_provider_results = materialized.provider_results
     try:
         (
-            index_result, provider_entries, import_result,
+            index_result, provider_entries,
             current, index_update, knowledge_problems,
         ) = collect_graph_inputs(
             root,
@@ -1692,22 +1656,24 @@ def materialize_graph(
             component_manifest_registry=component_manifest_registry,
             rebuild=rebuild,
         )
+        if any(problem.severity == "error" for problem in index_result[1]):
+            return None, index_result[1], {"repository": target.to_dict(), "materialization": {"status": "unavailable"}}
+        retry_paths = {
+            provider: _provider_retry_paths(previous_provider_results.get(provider), set(current["providers"][provider]["files"]))
+            for provider in PROVIDER_LANGUAGES
+        }
+        reusable = (
+            not rebuild and previous_snapshot is not None
+            and previous_manifest.get("input_digest") == current["input_digest"]
+            and not any(retry_paths.values())
+        )
+        initial_imports = None if reusable else resolve_code_imports(provider_entries, repo=target.root_path)
     except OSError as exc:
         return None, [Problem("error", "graph_input_unreadable", str(exc), str(exc.filename or target.display_path))], {
             "repository": target.to_dict(), "materialization": {"status": "unavailable"},
         }
-    if any(problem.severity == "error" for problem in index_result[1]):
-        return None, index_result[1], {"repository": target.to_dict(), "materialization": {"status": "unavailable"}}
-    import_resolutions, _import_meta = import_result
-    retry_paths = {
-        provider: _provider_retry_paths(previous_provider_results.get(provider), set(current["providers"][provider]["files"]))
-        for provider in PROVIDER_LANGUAGES
-    }
-    if (
-        not rebuild and previous_snapshot is not None
-        and str(previous_manifest.get("input_digest") or "") == current["input_digest"]
-        and not any(retry_paths.values())
-    ):
+    if initial_imports is None:
+        assert previous_snapshot is not None
         source_index, source_problems = materialize_source_index(
             root, target=target, database_path=state_dir / "source-index.sqlite3",
         )
@@ -1716,7 +1682,8 @@ def materialize_graph(
             "snapshot_digest": previous_snapshot.snapshot_digest,
             "provider_result_digests": previous_manifest.get("provider_result_digests", {}),
         }
-        atomic_write(state_dir / "manifest.json", json.dumps(reused_manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        if reused_manifest != previous_manifest:
+            atomic_write(state_dir / "manifest.json", json.dumps(reused_manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
         return previous_snapshot, [*knowledge_problems, *source_problems], {
             "repository": target.to_dict(),
             "materialization": {
@@ -1730,6 +1697,7 @@ def materialize_graph(
             },
         }
 
+    import_resolutions, _import_meta = initial_imports
     previous_provider_states = previous_manifest.get("providers") if isinstance(previous_manifest.get("providers"), dict) else {}
     results: list[SemanticProviderResult] = []
     reused_providers: list[str] = []
@@ -1801,6 +1769,7 @@ def materialize_graph(
         target=target,
         code_index_result=index_result,
         cached_semantic_results=results,
+        initial_imports=initial_imports,
         component_manifest_registry=component_manifest_registry,
     )
     if snapshot is None or any(problem.severity == "error" for problem in problems):

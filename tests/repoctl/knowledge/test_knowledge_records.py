@@ -98,6 +98,20 @@ def test_query_observes_only_selected_sources_and_status_reads_records(
     assert set(observed[1:]) == {"source0.py", "source1.py", "source2.py"}
 
 
+def test_symbol_only_query_matches_the_literal_symbol(tmp_path: Path) -> None:
+    for claim in ("Deploy ✅", "Unrelated decision"):
+        _data, problems, _warnings = add_knowledge_record(tmp_path, repo_id="", claim=claim)
+        assert not problems
+    result, _, _ = query_knowledge_records(tmp_path, repo_id="", query="✅")
+    assert [(entry["record"]["claim"], entry["matched_terms"]) for entry in result["results"]] == [
+        ("Deploy ✅", ["✅"]),
+    ]
+    missing, _, _ = query_knowledge_records(tmp_path, repo_id="", query="💡-✅")
+    assert missing["matched_count"] == 0
+    unfiltered, _, _ = query_knowledge_records(tmp_path, repo_id="", query=" ")
+    assert unfiltered["matched_count"] == 2
+
+
 def test_missing_source_is_reported_without_automatic_relocation(
     tmp_path: Path,
 ) -> None:
@@ -226,3 +240,105 @@ def test_source_outside_workspace_is_not_read(tmp_path: Path) -> None:
     assert not data and not warnings
     assert problems[0].code == "knowledge_source_unavailable"
     assert not (tmp_path / "docs/knowledge/records").exists()
+
+
+def test_finished_task_knowledge_is_queryable_and_recalled_without_a_second_write(tmp_path: Path, capsys) -> None:
+    from tools.repoctl.cli import main
+
+    def command(*args: str) -> dict:
+        assert main(["--workspace-root", str(tmp_path), *args, "--json"]) == 0
+        return json.loads(capsys.readouterr().out)["data"]
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "repoctl.json").write_text(json.dumps({"repositories": [{"id": "sales", "path": "repos/sales"}]}))
+    claim = "결제 재시도에서는 이미 저장한 결과를 반환한다."
+    body = tmp_path / "body.md"
+    body.write_text("# 결제\n\n## Handoff\n다음 요청을 검토한다.\n\n## Knowledge\n" + claim + "\n")
+    assert main(["--workspace-root", str(tmp_path), "task", "create", "결제", "--repo-id", "saels", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["problems"][0]["code"] == "repository_not_found"
+    assert not list((docs / "tasks").glob("*.md"))
+    created = command("task", "create", "결제", "--repo-id", "sales", "--start", "--body-file", str(body))
+    initial = command("knowledge", "query", "재시도", "--repo-id", "sales")
+    assert initial["matched_count"] == 0
+    command("task", "finish", created["task_id"])
+    assert not (docs / "knowledge/records").exists()
+    queried = command("knowledge", "query", "재시도", "--repo-id", "sales")["results"]
+    assert len(queried) == 1 and queried[0]["record"]["claim"] == claim
+    entry = queried[0]["record"]
+    assert entry["task_id"] == created["task_id"]
+    assert entry["source_statuses"][0]["status"] == "unchanged"
+    assert command("knowledge", "query", "재시도", "--workspace")["matched_count"] == 0
+    all_scopes = command("knowledge", "query", "재시도")
+    assert all_scopes["repo_id"] is None and all_scopes["results"][0]["record"]["id"] == entry["id"]
+    assert command("knowledge", "show", entry["id"])["record"]["repo_id"] == "sales"
+
+    archive = docs / "archive/tasks/decision.md"
+    archive.parent.mkdir(parents=True)
+    (tmp_path / created["path"]).rename(archive)
+    archive.write_bytes(archive.read_bytes().replace(b"## Knowledge\n", b"## Knowledge <!-- team -->\n").replace(b"\n", b"\r"))
+    shown = command("knowledge", "show", entry["id"], "--repo-id", "sales")
+    assert shown["path"] == "docs/archive/tasks/decision.md"
+    assert shown["record"]["claim"] == claim
+    command("knowledge", "add", "--workspace", "--claim", "공통 운영 원칙")
+    following = command("task", "create", "결제 복구", "--start")
+    resumed = command("task", "resume", following["task_id"])["knowledge"]
+    assert resumed["repo_id"] == "sales" and resumed["available_count"] == 2
+    assert resumed["records"][0]["claim"] == claim
+    assert main(["--workspace-root", str(tmp_path), "task", "resume", following["task_id"]]) == 0
+    assert claim in capsys.readouterr().out
+
+    assert main(["--workspace-root", str(tmp_path), "knowledge", "add", "--repo-id", "saels",
+                 "--claim", "typo", "--json"]) != 0
+    assert json.loads(capsys.readouterr().out)["problems"][0]["code"] == "repository_not_found"
+    command("knowledge", "add", "--repo-id", "sales", "--claim", "교정된 결론", "--replaces", entry["id"])
+    assert command("knowledge", "status", "--repo-id", "sales")["record_statuses"] == {"active": 1, "superseded": 1}
+    assert claim not in [r["claim"] for r in command("task", "resume", following["task_id"])["knowledge"]["records"]]
+
+    (docs / "repoctl.json").write_text(json.dumps({"repositories": [
+        {"id": "sales", "path": "repos/sales"}, {"id": "ops", "path": "repos/ops"}]}))
+    command("knowledge", "add", "--repo-id", "ops", "--claim", "다른 제품 운영")
+    assert command("knowledge", "query", "")["matched_count"] == 3
+    assert command("knowledge", "query", "", "--workspace")["matched_count"] == 1
+    assert command("knowledge", "status")["record_statuses"] == {"active": 3, "superseded": 1}
+    assert command("knowledge", "status", "--workspace")["record_count"] == 1
+    assert command("knowledge", "check")["record_count"] == 4
+    assert command("knowledge", "check", "--repo-id", "ops")["record_count"] == 1
+    unscoped = command("task", "resume", following["task_id"])["knowledge"]
+    assert unscoped["repo_id"] == "" and [r["claim"] for r in unscoped["records"]] == ["공통 운영 원칙"]
+
+
+def test_recall_is_bounded_and_skips_other_products_canceled_tasks_and_code_samples(tmp_path: Path) -> None:
+    from tools.repoctl.knowledge_records import knowledge_for_task
+
+    docs = tmp_path / "docs/tasks"
+    docs.mkdir(parents=True)
+    for name, status, scope, body in (
+        ("foreign", "done", "other", "## Knowledge\nprivate other product"),
+        ("cancel", "canceled", "main", "## Knowledge\nwithdrawn"),
+        ("example", "done", "main", "```md\n## Knowledge\nonly an example\n```"),
+        ("ordinary", "done", "main", "## Handoff\nordinary task notes"),
+    ):
+        (docs / (name + ".md")).write_text(f"---\nid: {name}\nstatus: {status}\nrepo_id: {scope}\n---\n\n{body}\n")
+    for i in range(8):
+        add_knowledge_record(tmp_path, repo_id="main", claim=f"정산 정리 {i} " + "글" * 500)
+    data, warnings = knowledge_for_task(tmp_path, task_id="next", repo_id="main", context="정산")
+    assert not warnings and data["available_count"] == 8 and data["truncated"]
+    assert len(data["records"]) == 5
+    assert all(len(note["claim"]) == 400 and note["claim_truncated"] for note in data["records"])
+
+
+def test_graph_checks_only_the_citations_of_returned_knowledge(tmp_path: Path) -> None:
+    from tools.repoctl.knowledge_records import observe_graph_knowledge
+
+    (tmp_path / "repos").mkdir()
+    source = tmp_path / "repos/source.py"
+    source.write_text("original")
+    record = add(tmp_path, "Billing decision")
+    snapshot_facts = {"record": record}
+    node = {"kind": "knowledge", "facts": snapshot_facts}
+    source.write_text("changed")
+    warnings = observe_graph_knowledge(tmp_path, [node, {"kind": "file"}])
+    assert [p.code for p in warnings] == ["knowledge_source_changed"]
+    assert node["facts"]["record"]["source_statuses"][0]["status"] == "changed"
+    assert "source_statuses" not in snapshot_facts["record"]

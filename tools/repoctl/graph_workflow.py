@@ -9,6 +9,7 @@ from typing import Any
 from .graph_model import GraphNode, GraphSnapshot
 from .git import normalize_repo_path
 from .io import source_lines
+from .language_profiles import is_semantic_source_language, language_for_path
 from .path_roles import is_test_path
 from .repositories import RepoSelectorStatus, RepoTarget, resolve_repo_selector_path
 
@@ -78,10 +79,12 @@ def _route_functions(tree: ast.AST | None, route: str) -> list[tuple[ast.Functio
         for decorator in node.decorator_list:
             if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Attribute):
                 continue
-            if decorator.func.attr not in _ROUTE_METHODS or not decorator.args:
+            if decorator.func.attr not in _ROUTE_METHODS:
                 continue
-            first = decorator.args[0]
-            if isinstance(first, ast.Constant) and isinstance(first.value, str) and first.value == route:
+            path = decorator.args[0] if decorator.args else next(
+                (kw.value for kw in decorator.keywords if kw.arg in {"path", "rule"}), None,
+            )
+            if isinstance(path, ast.Constant) and path.value == route:
                 matches.append((node, decorator.func.attr))
     return matches
 
@@ -526,6 +529,10 @@ def query_graph_workflow(
     chosen_symbol_ids: set[str] = set()
     entrypoint_source: list[tuple[str, str, ast.AST]] = []
     if route:
+        for path in seed_files:
+            if (not is_test_path(path) and not path.endswith(".py")
+                    and is_semantic_source_language(language_for_path(path))):
+                skipped_sources[path] = "route_analysis_unsupported"
         entrypoints, entrypoint_source = discover_route_entrypoints(seed_files, python_tree, route)
         if len(entrypoints) > 1:
             return {

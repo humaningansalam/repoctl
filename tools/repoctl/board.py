@@ -32,14 +32,13 @@ def _backlog_id(raw: str) -> str:
 def read_backlog_items(board_text: str) -> list[BacklogItem]:
     section = find_section(board_text, "Backlog")
     items: list[BacklogItem] = []
-    for start, end in bullet_item_ranges(board_text):
+    for start, end, line_start in bullet_item_ranges(board_text):
         if not (section.body_start <= start < section.end):
             continue
         end = min(end, section.end)
         raw = board_text[start:end].rstrip("\r\n")
         first_line = source_lines(raw)[0].rstrip("\r\n")
         title = inline_plain_text(first_line.lstrip(" \t")[1:].strip())
-        line_start = len(re.findall(r"\r\n?|\n", board_text[:start])) + 1
         line_end = line_start + len(re.findall(r"\r\n?|\n", raw))
         items.append(BacklogItem(_backlog_id(raw), title, raw, line_start, line_end, start, end))
     return items
@@ -64,9 +63,12 @@ def add_backlog_item(board_text: str, title: str, body: str = "") -> tuple[str, 
         raw += "\n\n" + "\n".join(f"    {line}" if line else "" for line in lines)
     def insert_at(position: int) -> tuple[str, BacklogItem] | None:
         updated, inserted_start = insert_document_block(board_text, position, raw)
-        created = [item for item in read_backlog_items(updated) if item.start == inserted_start]
-        if len(created) == 1 and created[0].title == title.strip():
-            return updated, created[0]
+        items = read_backlog_items(updated)
+        created = next((item for item in items if item.start == inserted_start), None)
+        if created is not None and created.title == title.strip():
+            if any(item.id == created.id and item.start != created.start for item in items):
+                raise RepoctlError(f"Backlog item already exists: {created.id}", code="duplicate_backlog_id")
+            return updated, created
         return None
 
     added = insert_at(section.end)
