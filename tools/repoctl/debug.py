@@ -83,7 +83,7 @@ def _result(command: str, data: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def record_command(root: Path, payload: dict, *, exit_code: int, duration_ms: int, argv: list[str]) -> None:
-    if not _enabled(root):
+    if os.environ.get("REPOCTL_NO_JOURNAL") == "1" or not _enabled(root):
         return
     command, data = payload["command"], payload["data"]
     task = data.get("task") or (data if command == "task.show" else {})

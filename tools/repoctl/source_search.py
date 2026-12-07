@@ -7,10 +7,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .io import Problem, source_lines
+from .io import Problem, SourceReadCost, source_lines
 from .repositories import RepoTarget
 from .source_index import (
-    collect_source_files, file_signature, first_token_span, open_source_index,
+    DECLARATION_PREFIX, IDENTIFIER_WORD, collect_source_files, file_signature, first_token_span, open_source_index,
     read_source, source_index_path, source_span, tokenize,
 )
 
@@ -81,7 +81,7 @@ def _search(
     root: Path, *, target: RepoTarget, query: str, limit: int,
     connection: sqlite3.Connection | None,
 ) -> tuple[dict[str, Any], list[Problem]]:
-    files, skipped, problems = collect_source_files(root, target=target)
+    files, skipped, problems, excluded_roles = collect_source_files(root, target=target)
     terms = set(tokenize(query))
     documents = {
         row["path"]: dict(row)
@@ -89,15 +89,13 @@ def _search(
     } if connection is not None else {}
     changed: set[str] = set()
     for path, source in files.items():
-        try:
-            signature = file_signature(source.absolute_path)
-        except OSError:
-            signature = ""
-        if (
-            path not in documents or documents[path]["signature"] != signature
-            or documents[path]["kind"] != source.kind
-        ):
-            changed.add(path)
+        if path in documents and documents[path]["kind"] == source.kind:
+            try:
+                if documents[path]["signature"] == file_signature(source.absolute_path):
+                    continue
+            except OSError:
+                pass
+        changed.add(path)
     deleted = set(documents) - set(files)
     replaced = changed | deleted
     cached_paths = set(documents) - replaced
@@ -113,8 +111,9 @@ def _search(
                 document_frequency[term] += 1
                 frequencies.setdefault(row["path"], Counter())[term] = row["frequency"]
 
+    cost = SourceReadCost()
     for path in sorted(changed):
-        document, skip, problem = read_source(files[path])
+        document, skip, problem = read_source(files[path], cost=cost)
         if skip is not None:
             skipped.append(skip)
         if problem is not None:
@@ -129,7 +128,7 @@ def _search(
         if matched or _path_match(path, query, target) != "terms":
             documents[path] = {
                 "kind": document.kind, "content_sha256": document.content_sha256,
-                "token_count": token_count, "body": document.text,
+                "token_count": token_count, "body": document.text if limit else "",
             }
             frequencies[path] = Counter({term: document.terms[term] for term in matched})
         del document  # Release the full vocabulary before reading the next file.
@@ -138,15 +137,30 @@ def _search(
         path for path in cached_paths if _path_match(path, query, target) != "terms"
     }
 
+    cached_body_files_read = cached_body_bytes_read = 0
+
     def body_for(path: str) -> str:
+        nonlocal cached_body_files_read, cached_body_bytes_read
         if path in cached_paths:
-            return connection.execute("SELECT body FROM documents WHERE path=?", (path,)).fetchone()["body"]
+            row = connection.execute(
+                "SELECT body, length(CAST(body AS BLOB)) AS bytes FROM bodies WHERE path=?", (path,)
+            ).fetchone()
+            if row is None:
+                raise sqlite3.DatabaseError(f"index body missing for {path}")
+            cached_body_files_read += 1
+            cached_body_bytes_read += row["bytes"]
+            return row["body"]
         return documents[path]["body"]
 
     identifier = re.compile(rf"(?<!\w){re.escape(query)}(?!\w)") if query.isidentifier() else None
-    declaration = re.compile(
-        rf"\b(?:class|interface|struct|enum|trait|object|def|fun|fn|func|function|type)[ \t]+{re.escape(query)}(?!\w)"
-    ) if identifier else None
+    declaration = re.compile(rf"{DECLARATION_PREFIX}{re.escape(query)}(?!\w)") if identifier else None
+    indexed_identifier = identifier is not None and IDENTIFIER_WORD.fullmatch(query) is not None
+    identifier_postings = {}
+    if limit and indexed_identifier and cached_paths:
+        identifier_postings = {
+            row["path"]: bool(row["declaration"])
+            for row in connection.execute("SELECT path, declaration FROM identifiers WHERE name=?", (query,))
+        }
     exact_identifiers: set[str] = set()
     declaration_matches: set[str] = set()
     average_length = total_length / count if count else 1.0
@@ -157,12 +171,19 @@ def _search(
         score = 0.0
         matched = frequencies.get(path, {})
         match_kind = _path_match(path, query, target)
-        if match_kind == "terms" and identifier and terms.issubset(matched):
-            body = body_for(path)
-            if query in body and identifier.search(body):
-                exact_identifiers.add(path)
-                if metadata["kind"] == "source" and declaration and declaration.search(body):
-                    declaration_matches.add(path)
+        if limit and match_kind == "terms" and identifier and terms.issubset(matched):
+            if path in cached_paths and indexed_identifier:
+                if path in identifier_postings:
+                    exact_identifiers.add(path)
+                    if identifier_postings[path]:
+                        declaration_matches.add(path)
+            else:
+                # Python identifiers can contain combining marks outside regex word runs.
+                body = body_for(path)
+                if identifier.search(body):
+                    exact_identifiers.add(path)
+                    if metadata["kind"] == "source" and declaration.search(body):
+                        declaration_matches.add(path)
         for term, frequency in sorted(matched.items()):
             inverse_frequency = math.log1p((count - document_frequency[term] + 0.5) / (document_frequency[term] + 0.5))
             # Standard BM25 parameters; all file kinds share the same scoring.
@@ -177,11 +198,12 @@ def _search(
     archives = ("docs/evidence/", "docs/archive/")
     if target.display_path != ".":
         archives += tuple(f"{target.display_path}/{prefix}" for prefix in archives)
-    results.sort(key=lambda result: (
-        priorities[result["match_kind"]], result["path"] not in exact_identifiers,
-        result["path"].startswith(archives),
-        result["path"] not in declaration_matches, -result["score"], result["path"],
-    ))
+    if limit:
+        results.sort(key=lambda result: (
+            priorities[result["match_kind"]], result["path"] not in exact_identifiers,
+            result["path"].startswith(archives),
+            result["path"] not in declaration_matches, -result["score"], result["path"],
+        ))
     returned = results if limit < 0 else results[:limit]
     for result in returned:
         path = result["path"]
@@ -189,7 +211,7 @@ def _search(
             body_for(path), terms, query, identifier, declaration if path in declaration_matches else None,
         )
         result.update(line_start=line_start, line_end=line_end, snippet=snippet)
-    partial = any(problem.code in {"source_unreadable", "source_changed_during_read", "source_directory_unreadable"} or problem.severity == "error" for problem in problems)
+    partial = any(problem.code in {"source_unreadable", "source_changed_during_read", "source_directory_unreadable", "source_size_limit"} or problem.severity == "error" for problem in problems)
     return {
         "repository": target.to_dict(), "query": query,
         "ranking": {"method": "BM25", "k1": 1.2, "b": 0.75, "path_matches_first": True},
@@ -198,6 +220,8 @@ def _search(
         "coverage": {
             "status": "partial" if partial else "complete",
             "files_considered": len(files), "files_searched": count,
+            "files_scanned": cost.files_scanned, "source_bytes_scanned": cost.source_bytes_scanned,
+            "excluded_repository_path_roles": excluded_roles,
             "skipped_files": sorted(skipped, key=lambda item: (item["path"], item["reason"])),
         },
         "index": {
@@ -205,6 +229,7 @@ def _search(
             "path": source_index_path(root, target).relative_to(root).as_posix(),
             "cached_files": len(cached_paths), "changed_files": len(changed),
             "deleted_files": len(deleted),
+            "body_files_read": cached_body_files_read, "body_bytes_read": cached_body_bytes_read,
         },
     }, problems
 

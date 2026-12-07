@@ -6,7 +6,7 @@ from tools.repoctl import debug
 from tools.repoctl.cli import main
 
 
-def test_debug_uses_the_selected_workspace_without_logging_argument_values(tmp_path: Path, capsys):
+def test_debug_uses_the_selected_workspace_without_logging_argument_values(tmp_path: Path, capsys, monkeypatch):
     (tmp_path / "docs").mkdir()
     journal = tmp_path / debug.JOURNAL
 
@@ -37,6 +37,10 @@ def test_debug_uses_the_selected_workspace_without_logging_argument_values(tmp_p
     with journal.open("a") as out:
         out.write("invalid\n")
     before = journal.read_bytes()
+    with monkeypatch.context() as env:
+        env.setenv("REPOCTL_NO_JOURNAL", "1")
+        assert call("task", "list")[0] == 0
+        assert journal.read_bytes() == before
     code, summary = call("debug", "summary")
     assert code == 0
     capture = summary["data"]["capture"]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from textwrap import dedent
 from types import SimpleNamespace
 
 from tools.repoctl.cli import main
@@ -347,249 +348,328 @@ def test_graph_python_calls_follow_lexical_scopes(tmp_path: Path, monkeypatch, c
     repo = tmp_path / "repos"
     init_repo(repo)
     (repo / "scope.py").write_text(
-        "def target():\n"
-        "    return 1\n\n"
-        "def other():\n"
-        "    return 2\n\n"
-        "class Factory:\n"
-        "    pass\n\n"
-        "def call_class():\n"
-        "    return Factory()\n\n"
-        "class ClassComprehension:\n"
-        "    def target():\n"
-        "        return 9\n"
-        "    values = [target() for _ in (1,)]\n\n"
-        "class EarlyClassSuite:\n"
-        "    value = later_class_target()\n\n"
-        "def later_class_target():\n"
-        "    return 10\n\n"
-        "f = target\n"
-        "handler = target\n\n"
-        "def call_alias():\n"
-        "    return f()\n\n"
-        "def outer():\n"
-        "    def inner():\n"
-        "        return target()\n"
-        "    inner: object\n"
-        "    return inner()\n\n"
-        "def shadowed(target):\n"
-        "    return target()\n\n"
-        "def comprehension_shadow(values):\n"
-        "    return [target() for target in values]\n\n"
-        "def comprehension_direct(values):\n"
-        "    return [target() for value in values]\n\n"
-        "def call_before_alias():\n"
-        "    target()\n"
-        "    target = other\n\n"
-        "def call_before_definition():\n"
-        "    inner()\n"
-        "    def inner():\n"
-        "        return 1\n\n"
-        "def comprehension_assignment():\n"
-        "    [f := other for _ in ()]\n"
-        "    return f()\n\n"
-        "def comprehension_assignment_target(box, values):\n"
-        "    return [box.items[0] for box.items[target()] in values]\n\n"
-        "def pattern_assignment(value):\n"
-        "    match value:\n"
-        "        case {'handler': handler}:\n"
-        "            pass\n"
-        "    return handler()\n\n"
-        "def conditional_definition():\n"
-        "    if False:\n"
-        "        def hidden():\n"
-        "            return 1\n"
-        "    return hidden()\n\n"
-        "def deleted_target():\n"
-        "    return 3\n\n"
-        "del deleted_target\n\n"
-        "def call_deleted_target():\n"
-        "    return deleted_target()\n\n"
-        "early_alias = later_target\n\n"
-        "def later_target():\n"
-        "    return 4\n\n"
-        "def call_early_alias():\n"
-        "    return early_alias()\n\n"
-        "def replace_target(function):\n"
-        "    return other\n\n"
-        "@replace_target\n"
-        "def decorated_target():\n"
-        "    return 5\n\n"
-        "def call_decorated_target():\n"
-        "    return decorated_target()\n\n"
-        "def annotation_only():\n"
-        "    value: target()\n\n"
-        "def annotated_unbound():\n"
-        "    target: object\n"
-        "    return target()\n\n"
-        "def annotation_target(items):\n"
-        "    items[target()]: int\n\n"
-        "def generator_lazy():\n"
-        "    return (target() for _ in (1,))\n\n"
-        "def generator_iterable():\n"
-        "    return (value for value in target())\n\n"
-        "def recursive(value):\n"
-        "    if value:\n"
-        "        return recursive(value - 1)\n"
-        "    return 0\n\n"
-        "def outer_default():\n"
-        "    def inner(value=target()):\n"
-        "        return value\n"
-        "    return inner\n\n"
-        "def outer_self_default():\n"
-        "    def inner(value=inner()):\n"
-        "        return value\n"
-        "    return inner\n\n"
-        "def outer_lambda_default():\n"
-        "    handler = lambda value=target(): value\n"
-        "    return handler\n\n"
-        "def walrus_definition():\n"
-        "    def local_target():\n"
-        "        return 11\n"
-        "    def local_other():\n"
-        "        return 12\n"
-        "    def install(value=(local_target := local_other)):\n"
-        "        return value\n"
-        "    return local_target()\n\n"
-        "def walrus_comprehension():\n"
-        "    def local_target():\n"
-        "        return 13\n"
-        "    def local_other():\n"
-        "        return 14\n"
-        "    [(local_target := local_other) for _ in (1,)]\n"
-        "    return local_target()\n\n"
-        "def install_global():\n"
-        "    global installed_target\n"
-        "    def installed_target():\n"
-        "        return 6\n\n"
-        "def call_installed_target():\n"
-        "    return installed_target()\n\n"
-        "def nonlocal_rebinding():\n"
-        "    def installer():\n"
-        "        nonlocal selected\n"
-        "        def selected():\n"
-        "            return 7\n\n"
-        "    def selected():\n"
-        "        return 8\n\n"
-        "    installer()\n"
-        "    return selected()\n\n"
-        "class ClassGlobalBindings:\n"
-        "    global installed_alias, installed_import, installed_function\n"
-        "    installed_alias = target\n"
-        "    from dependency import remote_target as installed_import\n"
-        "    def installed_function():\n"
-        "        return 15\n\n"
-        "    installed_value = installed_alias()\n\n"
-        "def call_class_global_alias():\n"
-        "    return installed_alias()\n\n"
-        "def call_class_global_import():\n"
-        "    return installed_import()\n\n"
-        "def call_class_global_function():\n"
-        "    return installed_function()\n\n"
-        "def class_nonlocal_rebinding():\n"
-        "    def selected():\n"
-        "        return 20\n"
-        "    class Installer:\n"
-        "        nonlocal selected\n"
-        "        def selected():\n"
-        "            return 21\n"
-        "        value = selected()\n"
-        "    return Installer.value\n\n"
-        "class FutureClassLocal:\n"
-        "    value = target()\n"
-        "    target = other\n\n"
-        "def outer_previous_default():\n"
-        "    def selected():\n"
-        "        return 16\n"
-        "    def selected(value=selected()):\n"
-        "        return value\n"
-        "    return selected\n\n"
-        "class ClassTimeline:\n"
-        "    def selected():\n"
-        "        return 17\n"
-        "    value = selected()\n"
-        "    def selected():\n"
-        "        return 18\n\n"
-        "class StaticCaller:\n"
-        "    def target(self):\n"
-        "        return 19\n"
-        "    @staticmethod\n"
-        "    def caller(self):\n"
-        "        return self.target()\n\n"
-        "annotated_alias: object = target\n"
-        "annotated_alias: object\n\n"
-        "def call_annotated_alias():\n"
-        "    return annotated_alias()\n\n"
-        "def decorator_factory():\n"
-        "    return lambda function: function\n\n"
-        "def direct_decorator(value):\n"
-        "    return value\n\n"
-        "def outer_direct_decorator():\n"
-        "    @direct_decorator\n"
-        "    def inner():\n"
-        "        return 1\n"
-        "    return inner\n\n"
-        "def outer_class_decorator():\n"
-        "    @direct_decorator\n"
-        "    class Inner:\n"
-        "        pass\n"
-        "    return Inner\n\n"
-        "def outer_class_suite():\n"
-        "    class Inner:\n"
-        "        value = target()\n"
-        "    return Inner\n\n"
-        "def outer_decorator():\n"
-        "    @decorator_factory()\n"
-        "    def inner():\n"
-        "        return 1\n"
-        "    return inner()\n\n"
-        "class Flow:\n"
-        "    def target(self):\n"
-        "        return 1\n\n"
-        "    def outer(self):\n"
-        "        def closure():\n"
-        "            return self.target()\n"
-        "        def shadowed(self):\n"
-        "            return self.target()\n"
-        "        return closure()\n\n"
-        "class NamedReceiver:\n"
-        "    def target(instance):\n"
-        "        return 1\n"
-        "    def caller(instance):\n"
-        "        return instance.target()\n\n"
-        "class NonReceiverSelf:\n"
-        "    def target(receiver):\n"
-        "        return 1\n"
-        "    def caller(receiver, self):\n"
-        "        return self.target()\n\n"
-        "class WrappedStatic:\n"
-        "    def target(instance):\n"
-        "        return 1\n"
-        "    def caller(receiver):\n"
-        "        return receiver.target()\n"
-        "    caller = staticmethod(caller)\n",
+        dedent("""\
+        def target():
+            return 1
+
+        def other():
+            return 2
+
+        class Factory:
+            pass
+
+        def call_class():
+            return Factory()
+
+        class ClassComprehension:
+            def target():
+                return 9
+            values = [target() for _ in (1,)]
+
+        class EarlyClassSuite:
+            value = later_class_target()
+
+        def later_class_target():
+            return 10
+
+        f = target
+        handler = target
+
+        def call_alias():
+            return f()
+
+        def outer():
+            def inner():
+                return target()
+            inner: object
+            return inner()
+
+        def shadowed(target):
+            return target()
+
+        def comprehension_shadow(values):
+            return [target() for target in values]
+
+        def comprehension_direct(values):
+            return [target() for value in values]
+
+        def call_before_alias():
+            target()
+            target = other
+
+        def call_before_definition():
+            inner()
+            def inner():
+                return 1
+
+        def comprehension_assignment():
+            [f := other for _ in ()]
+            return f()
+
+        def comprehension_assignment_target(box, values):
+            return [box.items[0] for box.items[target()] in values]
+
+        def pattern_assignment(value):
+            match value:
+                case {'handler': handler}:
+                    pass
+            return handler()
+
+        def conditional_definition():
+            if False:
+                def hidden():
+                    return 1
+            return hidden()
+
+        def deleted_target():
+            return 3
+
+        del deleted_target
+
+        def call_deleted_target():
+            return deleted_target()
+
+        early_alias = later_target
+
+        def later_target():
+            return 4
+
+        def call_early_alias():
+            return early_alias()
+
+        def replace_target(function):
+            return other
+
+        @replace_target
+        def decorated_target():
+            return 5
+
+        def call_decorated_target():
+            return decorated_target()
+
+        def annotation_only():
+            value: target()
+
+        def annotated_unbound():
+            target: object
+            return target()
+
+        def annotation_target(items):
+            items[target()]: int
+
+        def generator_lazy():
+            return (target() for _ in (1,))
+
+        def generator_iterable():
+            return (value for value in target())
+
+        def recursive(value):
+            if value:
+                return recursive(value - 1)
+            return 0
+
+        def outer_default():
+            def inner(value=target()):
+                return value
+            return inner
+
+        def outer_self_default():
+            def inner(value=inner()):
+                return value
+            return inner
+
+        def outer_lambda_default():
+            handler = lambda value=target(): value
+            return handler
+
+        def walrus_definition():
+            def local_target():
+                return 11
+            def local_other():
+                return 12
+            def install(value=(local_target := local_other)):
+                return value
+            return local_target()
+
+        def walrus_comprehension():
+            def local_target():
+                return 13
+            def local_other():
+                return 14
+            [(local_target := local_other) for _ in (1,)]
+            return local_target()
+
+        def install_global():
+            global installed_target
+            def installed_target():
+                return 6
+
+        def call_installed_target():
+            return installed_target()
+
+        def nonlocal_rebinding():
+            def installer():
+                nonlocal selected
+                def selected():
+                    return 7
+
+            def selected():
+                return 8
+
+            installer()
+            return selected()
+
+        class ClassGlobalBindings:
+            global installed_alias, installed_import, installed_function
+            installed_alias = target
+            from dependency import remote_target as installed_import
+            def installed_function():
+                return 15
+
+            installed_value = installed_alias()
+
+        def call_class_global_alias():
+            return installed_alias()
+
+        def call_class_global_import():
+            return installed_import()
+
+        def call_class_global_function():
+            return installed_function()
+
+        def class_nonlocal_rebinding():
+            def selected():
+                return 20
+            class Installer:
+                nonlocal selected
+                def selected():
+                    return 21
+                value = selected()
+            return Installer.value
+
+        class FutureClassLocal:
+            value = target()
+            target = other
+
+        def outer_previous_default():
+            def selected():
+                return 16
+            def selected(value=selected()):
+                return value
+            return selected
+
+        class ClassTimeline:
+            def selected():
+                return 17
+            value = selected()
+            def selected():
+                return 18
+
+        class StaticCaller:
+            def target(self):
+                return 19
+            @staticmethod
+            def caller(self):
+                return self.target()
+
+        annotated_alias: object = target
+        annotated_alias: object
+
+        def call_annotated_alias():
+            return annotated_alias()
+
+        def decorator_factory():
+            return lambda function: function
+
+        def direct_decorator(value):
+            return value
+
+        def outer_direct_decorator():
+            @direct_decorator
+            def inner():
+                return 1
+            return inner
+
+        def outer_class_decorator():
+            @direct_decorator
+            class Inner:
+                pass
+            return Inner
+
+        def outer_class_suite():
+            class Inner:
+                value = target()
+            return Inner
+
+        def outer_decorator():
+            @decorator_factory()
+            def inner():
+                return 1
+            return inner()
+
+        class Flow:
+            def target(self):
+                return 1
+
+            def outer(self):
+                def closure():
+                    return self.target()
+                def shadowed(self):
+                    return self.target()
+                return closure()
+
+        class NamedReceiver:
+            def target(instance):
+                return 1
+            def caller(instance):
+                return instance.target()
+
+        class NonReceiverSelf:
+            def target(receiver):
+                return 1
+            def caller(receiver, self):
+                return self.target()
+
+        class WrappedStatic:
+            def target(instance):
+                return 1
+            def caller(receiver):
+                return receiver.target()
+            caller = staticmethod(caller)
+        """),
         encoding="utf-8",
     )
     (repo / "conditional_method.py").write_text(
-        "class Service:\n"
-        "    if False:\n"
-        "        def hidden(self):\n"
-        "            return 1\n\n"
-        "    def caller(self):\n"
-        "        return self.hidden()\n\n"
-        "class DeletedService:\n"
-        "    def hidden(self):\n"
-        "        return 1\n\n"
-        "    del hidden\n\n"
-        "    def caller(self):\n"
-        "        return self.hidden()\n",
+        dedent("""\
+        class Service:
+            if False:
+                def hidden(self):
+                    return 1
+
+            def caller(self):
+                return self.hidden()
+
+        class DeletedService:
+            def hidden(self):
+                return 1
+
+            del hidden
+
+            def caller(self):
+                return self.hidden()
+        """),
         encoding="utf-8",
     )
-    (repo / "dependency.py").write_text("def remote_target():\n    return 1\n", encoding="utf-8")
+    (repo / "dependency.py").write_text(dedent("""\
+        def remote_target():
+            return 1
+        """), encoding="utf-8")
     (repo / "local_import.py").write_text(
-        "def call_before_import():\n"
-        "    remote_target()\n"
-        "    from dependency import remote_target\n",
+        dedent("""\
+        def call_before_import():
+            remote_target()
+            from dependency import remote_target
+        """),
         encoding="utf-8",
     )
     monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
@@ -834,12 +914,34 @@ def test_graph_file_query_returns_direct_test_relation(tmp_path: Path, monkeypat
         "from auth import validate_token\n\n\ndef test_validate_token() -> None:\n    assert validate_token('ok')\n",
         encoding="utf-8",
     )
+    (repo / "renewal_test.py").write_text(
+        "from auth import validate_token\n\ndef test_renewal():\n    assert validate_token('ok')\n",
+        encoding="utf-8",
+    )
+    (repo / "pixel_hit_test.py").write_text(
+        "from auth import validate_token\n\ndef inspect_pixel(token):\n    return validate_token(token)\n",
+        encoding="utf-8",
+    )
     _materialize(tmp_path)
     monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
 
     assert main(["graph", "query", "--file", "repos/auth.py", "--json"]) == 0
     graph_result = json.loads(capsys.readouterr().out)["data"]["result"]
-    direct_test = next(path for path in graph_result["paths"] if path["edge"] == "TESTS_FILE")
-    assert direct_test["from"]["path"] == "tests/test_auth.py"
+    test_edges = {path["from"]["path"]: path for path in graph_result["paths"] if path["edge"] == "TESTS_FILE"}
+    direct_test = test_edges["tests/test_auth.py"]
     assert direct_test["to"]["path"] == "auth.py"
     assert direct_test["source"]["facts"]["evidence_type"] == "direct_test_import"
+    assert direct_test["source"]["assertion"] == "resolved"
+    assert test_edges["renewal_test.py"]["source"]["assertion"] == "resolved"
+    weak = test_edges["pixel_hit_test.py"]["source"]
+    assert weak["assertion"] == "candidate" and weak["facts"]["test_role_evidence"] == "filename_pattern"
+    assert any(path["edge"] == "IMPORTS_FILE" and path["from"]["path"] == "pixel_hit_test.py"
+               and path["source"]["assertion"] == "resolved" for path in graph_result["paths"])
+
+    assert main(["graph", "workflow", "--symbol", "validate_token", "--in-file", "auth.py", "--json"]) == 0
+    stages = json.loads(capsys.readouterr().out)["data"]["result"]["stages"]
+    assert {test["path"]: test["relation"] for test in stages["tests"]} == {
+        "pixel_hit_test.py": "candidate", "renewal_test.py": "resolved", "tests/test_auth.py": "resolved",
+    }
+    assert any(item["path"] == "pixel_hit_test.py" and item["relation"] == "resolved"
+               for item in stages["callers_or_dependents"])

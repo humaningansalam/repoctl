@@ -20,7 +20,7 @@ Successful commands exit with status 0. A result containing problems exits with 
 
 With `"debug_mode": true` in the workspace's `docs/repoctl.json`, commands that reach execution append their name, duration, exit status and diagnostic codes to `.repoctl-state/debug/events.jsonl`. Task selection and source or Knowledge queries also record their outcome and up to 32 returned paths. Search text, snippets and Task prose stay out of the journal.
 
-`debug summary --json` reads the journal. It reports capture status, retained dates, counts by command and invalid entries. The journal rotates at 8 MiB. A missing or false setting disables writes. The summary is read-only.
+`debug summary --json` reads the journal. It reports capture status, retained dates, counts by command and invalid entries. The journal rotates at 8 MiB. Set `REPOCTL_NO_JOURNAL=1` to suppress capture for an invocation while preserving workspace settings.
 
 ## Task results
 
@@ -34,7 +34,8 @@ Task identity includes `id`, `title`, `status`, `path`, `repo_id` and `parent`. 
 | `task show` | Task identity, parsed `frontmatter` and authored `body` |
 | `task show --summary` | Task identity |
 | `task show --section <HEADING>` | `task`, `section` and that section's `body` |
-| `task resume <ID>` | `task`, authored `handoff`, and `knowledge` with `records`, `available_count`, `truncated`, and the selected `repo_id`. A blocked Task also returns `blocked_reason`. `--full` includes body and frontmatter |
+| `task resume <ID>` | `task`, authored `handoff`, active `knowledge` and scoped `related_tasks`. A blocked Task also returns `blocked_reason`. `--full` includes body and frontmatter |
+| `task handoff <ID> --body TEXT` or `--body-file PATH` | Replaces the authored Handoff and returns `task_id`, the same `path` and `status` |
 | `task resume` | The single live Task, or `task: null` and a `candidates` list |
 | `task create`, `start`, `block`, `finish`, `cancel` | `task_id`, resulting `path` and `status`. Starting a Task also returns `knowledge`. |
 
@@ -58,13 +59,15 @@ Knowledge records contain an ID, repository association and claim. Optional fiel
 
 Workspace notes use an empty `repo_id`. With no selector, `knowledge query`, `show`, `status` and `check` read across all scopes in the selected workspace. `--workspace` selects workspace notes and `--repo-id <ID>` selects that product. `task create` and `knowledge add` validate an explicit product ID against the workspace's repositories, including configured checkouts that are currently offline. A cited source is an existing workspace-relative file; its saved reference contains a `content_sha256`.
 
-A Task can contribute authored decisions during work and its recorded outcome on completion. Sources include a finish summary, a result section, or a decision or Knowledge section. The record links to the Task document at its current path. Completing a Task writes only the Task. `task create --start`, `task start` and `task resume` include up to five active workspace and selected product records. Notes scoped to particular files with `--applies-to` are shown when the Task names an applicable file or its subject matches the note. Each returned entry supplies its ID, path, product scope, and a claim preview of up to 400 characters. A Task without a product ID includes the single available product when unambiguous. `task resume --full` in text mode still prints the original Markdown.
+The outcome of a completed Task stays in its Markdown. Finish and resume offer a nonempty authored `## Knowledge` section as `promotion` with `task_id`, `path` and `section`. `knowledge add --from-task <ID>` publishes that section as the claim. The resulting record retains its origin in `from_task` with `id`, `path` and `section`. Use `--section` to choose another section. Repeating the same promotion returns the existing record.
+
+`task create --start`, `task start` and `task resume` return up to five relevant active records in `knowledge.records`. On resume, `related_tasks.records` contains up to five completed Tasks in the selected Task's scope. Each entry includes `id`, `title`, `path`, `repo_id`, `status` and previews of `decisions` and `result`. Explicit Task links rank first. Repoctl keeps a rebuildable index under `.repoctl-state/task-index/`. In text mode `task resume --full` prints the original Markdown.
 
 `knowledge add` returns `record` and `record_path`. Query entries include `exact_match` and `matched_terms` for the match. Queries select active records by default; `--include-superseded` also returns replaced records. Queries made entirely of symbols match their literal text. A blank query lists records. A negative `--limit` returns all matches; zero returns counts only.
 
 Authored Markdown immediately under `docs/knowledge/` contributes a workspace note, or a product note when its frontmatter contains `repo_id`. The directory README is a guide.
 
-Record `status` is `active` or `superseded`. `source_statuses` independently observes each cited file as `unchanged`, `changed`, `missing` or `unavailable`. An unavailable source could not be read. The saved source hash identifies the cited content. Applicability in `applies_to.paths` is relative to the associated repository, or to the workspace for workspace records.
+Record `status` is `active` or `superseded`. `source_statuses` observes each citation as `unchanged`, `changed`, `missing` or `unavailable`. A regular file citation hashes the entire file. A promoted Task citation includes its `section` and hashes that section's Markdown. Repoctl also checks the originating Task's ID and scope. Editing a Handoff or completing the Task preserves a citation to an unchanged Knowledge section. Applicability in `applies_to.paths` is relative to the associated repository, or to the workspace for workspace records.
 
 ## Source navigation
 

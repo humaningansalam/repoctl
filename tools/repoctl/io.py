@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import errno
 import os
 import re
@@ -10,6 +11,49 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
+
+
+MAX_SOURCE_BYTES = 4 * 1024 * 1024
+_SOURCE_PROBE_BYTES = 8192
+
+
+@dataclass
+class SourceReadCost:
+    files_scanned: int = 0
+    source_bytes_scanned: int = 0
+
+
+def read_utf8_source(
+    path: Path, file_stat: os.stat_result, *, cost: SourceReadCost | None = None,
+) -> tuple[bytes, str | None, str]:
+    if not stat.S_ISREG(file_stat.st_mode):
+        return b"", None, "not_regular"
+    if file_stat.st_size > MAX_SOURCE_BYTES:
+        return b"", None, "size_limit"
+    with path.open("rb") as stream:
+        if cost is not None:
+            cost.files_scanned += 1
+        raw = stream.read(_SOURCE_PROBE_BYTES)
+        if cost is not None:
+            cost.source_bytes_scanned += len(raw)
+        if b"\x00" in raw:
+            return b"", None, "binary"
+        try:
+            # The prefix may end in the middle of a valid UTF-8 character.
+            text, consumed = codecs.utf_8_decode(raw, "strict", len(raw) < _SOURCE_PROBE_BYTES)
+            if len(raw) == _SOURCE_PROBE_BYTES:
+                tail = stream.read(MAX_SOURCE_BYTES + 1 - len(raw))
+                if cost is not None:
+                    cost.source_bytes_scanned += len(tail)
+                if len(raw) + len(tail) > MAX_SOURCE_BYTES:
+                    return b"", None, "size_limit"
+                if b"\x00" in tail:
+                    return b"", None, "binary"
+                text += (raw[consumed:] + tail).decode("utf-8")
+                raw += tail
+        except UnicodeDecodeError:
+            return b"", None, "non_utf8"
+    return raw, text, ""
 
 
 class RepoctlError(RuntimeError):
@@ -63,8 +107,12 @@ def find_workspace_root(explicit: str | Path | None = None) -> Path:
     here = Path.cwd().resolve()
     ancestors = (here, *here.parents)
     for candidate in ancestors:
-        if ((candidate / "docs/tasks").is_dir() or (candidate / "docs/repoctl.json").is_file()
-                or (candidate / ".git").exists()):
+        if (candidate / "docs/repoctl.json").is_file():
+            return candidate
+        if (candidate / ".git").exists():
+            from .repositories import owning_workspace
+            return owning_workspace(candidate) or candidate
+        if (candidate / "docs/tasks").is_dir():
             return candidate
     raise RepoctlError("workspace not found; pass --workspace-root or set REPOCTL_WORKSPACE_ROOT", code="workspace_root_not_found")
 

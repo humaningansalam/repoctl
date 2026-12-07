@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 from tools.repoctl.cli import main
@@ -90,6 +91,53 @@ def test_index_code_extracts_dart_and_csharp_inventory(tmp_path: Path, monkeypat
     assert csharp_entry["parse_status"] == "skipped"
     assert payload["data"]["summary"]["languages"]["dart"] == 1
     assert payload["data"]["summary"]["languages"]["csharp"] == 1
+
+
+def test_index_code_changed_reports_rename_and_deletion(tmp_path: Path, capsys) -> None:
+    from tests.repoctl.repository.test_repositories import commit_all
+
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    (repo / "before.py").write_text("def kept(): return 1\n")
+    (repo / "gone.py").write_text("def gone(): return 2\n")
+    commit_all(repo)
+    subprocess.run(["git", "mv", "before.py", "after.py"], cwd=repo, check=True)
+    (repo / "gone.py").unlink()
+    assert main(["--workspace-root", str(tmp_path), "index", "code", "--changed", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)["data"]
+    rows = {row["path"]: row for row in data["files"]}
+    assert (rows["after.py"]["change"], rows["after.py"]["old_path"], rows["after.py"]["symbols"]) == (
+        "renamed", "before.py", ["kept"],
+    )
+    assert rows["gone.py"]["change"] == "deleted" and rows["gone.py"]["parse_status"] == "skipped"
+    assert data["summary"]["parse_error"] == 0
+
+
+def test_index_code_shares_generated_path_exclusions_in_full_and_changed_scopes(tmp_path: Path, capsys) -> None:
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    product = {
+        "bin/run.py", "build/helper.py", "src/runtime/logic.py", "src/staging/config.py",
+        "src/build/model.py", "src/cache/reader.py", "tests/fixtures/build/project.py", ".runtime/launcher.py",
+    }
+    generated = {
+        ".runtime/reports/report.py", ".runtime/summary.md", "docs/.playwright-cli/page.py",
+        "build/output.py", "bin/output.py", "cache/scan.py", "staging/copy.py",
+        "app/build/intermediates/cache.py", "app/.cache/code.py", "docs/evidence/run/staging-revisions/source.py",
+    }
+    for name in product | generated:
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("def tracked(): pass\n")
+    subprocess.run(["git", "add", "bin/run.py", "build/helper.py", ".runtime"], cwd=repo, check=True)
+
+    for scope in ([], ["--changed"]):
+        assert main(["--workspace-root", str(tmp_path), "index", "code", "--json", *scope]) == 0
+        data = json.loads(capsys.readouterr().out)["data"]
+        assert {row["path"] for row in data["files"]} == product
+        assert sum(data["summary"]["excluded_path_roles"].values()) == len(generated)
 
 
 def test_index_code_changed_requires_repo_git(tmp_path: Path, monkeypatch, capsys) -> None:

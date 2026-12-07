@@ -305,13 +305,57 @@ def repo_layout(root: Path) -> RepoLayout:
     return _layout_from_settings(root, load_workspace_settings(root))
 
 
+def owning_workspace(checkout: Path) -> Path | None:
+    """Only a declared or direct product checkout belongs to an outer workspace."""
+    for parent in checkout.parents:
+        configured = (parent / "docs/repoctl.json").is_file()
+        if not configured and not (parent / "docs/tasks").is_dir():
+            continue
+        settings = load_workspace_settings(parent)
+        entries = settings.get("repositories")
+        if entries is None:
+            return parent if checkout == parent / "repos" else None
+        if isinstance(entries, list) and any(
+            isinstance(entry, dict) and isinstance(entry.get("path"), str)
+            and (parent / _safe_rel(entry["path"])).resolve() == checkout
+            for entry in entries
+        ):
+            return parent
+        return None
+    return None
+
+
+def current_product(root: Path, *, layout: RepoLayout | None = None) -> RepoTarget | None:
+    """Infer a product only from the innermost Git checkout below this workspace."""
+    here = Path.cwd().resolve()
+    for candidate in (here, *here.parents):
+        if not candidate.is_relative_to(root):
+            break
+        if (candidate / ".git").exists():
+            if candidate == root and layout is None:
+                # A Git workspace may contain documents only. Associate work
+                # with the root product only when that identity was adopted.
+                entries = load_workspace_settings(root).get("repositories")
+                if not isinstance(entries, list) or not any(
+                    isinstance(entry, dict) and entry.get("path") in (".", "./") for entry in entries
+                ):
+                    return None
+            return next((target for target in (layout or repo_layout(root)).targets
+                         if target.root_path.resolve() == candidate
+                         and (candidate != root or target.identity_source == RepositoryIdentitySource.PINNED)), None)
+    return None
+
+
 def default_repo_target(root: Path, *, layout: RepoLayout | None = None) -> RepoTarget | None:
     layout = layout or repo_layout(root)
     if not layout.targets:
         return None
-    if len(layout.targets) > 1:
+    if len(layout.targets) == 1:
+        return _require_git_target(layout.targets[0])
+    selected = current_product(root, layout=layout)
+    if selected is None:
         raise RepoctlError("multiple product repositories configured; pass --repo-id", code="repository_selector_required")
-    return _require_git_target(layout.targets[0])
+    return _require_git_target(selected)
 
 
 def _require_git_target(target: RepoTarget) -> RepoTarget:
@@ -343,9 +387,7 @@ def require_repo_target(root: Path, repo_id: str | None = None, *, layout: RepoL
         raise RepoctlError("product repository is missing", code="repository_not_found")
     if repo_id:
         return _require_git_target(registered_repo_target(root, repo_id, layout=layout))
-    if len(layout.targets) > 1:
-        raise RepoctlError("multiple product repositories configured; pass --repo-id", code="repository_selector_required")
-    return _require_git_target(layout.targets[0])
+    return default_repo_target(root, layout=layout)
 
 
 def repo_check_problems(root: Path, layout: RepoLayout) -> list[dict[str, str]]:

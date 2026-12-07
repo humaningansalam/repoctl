@@ -25,7 +25,7 @@ from .component_projection import (
     ComponentManifestRegistry,
 )
 from .source_index import materialize_source_index
-from .graph import build_graph
+from .graph import GRAPH_RELATION_INPUT_VERSION, build_graph, read_graph_knowledge
 from .graph_import_resolver import ImportResolution, resolve_code_imports
 from .graph_model import GraphEdge, GraphNode, GraphSnapshot, digest_data
 from .graph_semantic_model import (
@@ -45,12 +45,11 @@ from .graph_semantic_model import (
     SemanticProviderResult,
     SourceAnchor,
 )
-from .graph_semantic_provider import PROVIDER_INPUT_VERSIONS, PROVIDER_LANGUAGES, build_semantic_provider
+from .graph_semantic_provider import PROVIDER_INPUT_VERSIONS, PROVIDER_LANGUAGES, build_semantic_provider, provider_file_identity
 from .graph_structured_relations import STRUCTURED_RELATION_INPUT_VERSION
 from .git import repo_file_state_records
 from .io import Problem, atomic_write
 from .language_profiles import language_for_path
-from .knowledge_records import knowledge_records_for_graph
 from .inventory import file_inventory
 from .repositories import RepoTarget
 
@@ -247,20 +246,6 @@ def _config_records(
     return sorted(records, key=lambda item: str(item.get("path") or ""))
 
 
-def _tool_file_identity(path: Path | None) -> dict[str, object] | None:
-    if path is None:
-        return None
-    resolved = path.resolve()
-    try:
-        info = resolved.stat()
-    except OSError as exc:
-        return {"path": resolved.as_posix(), "unavailable": type(exc).__name__}
-    return {
-        "path": resolved.as_posix(),
-        "stat": [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns],
-    }
-
-
 def _provider_tool_inputs(target: RepoTarget, provider: str, paths: set[str]) -> dict[str, object]:
     if not paths:
         return {}
@@ -273,23 +258,21 @@ def _provider_tool_inputs(target: RepoTarget, provider: str, paths: set[str]) ->
             source = "repoctl_bundled"
         node = shutil.which("node")
         return {
-            "node": _tool_file_identity(Path(node) if node else None),
-            "compiler": _tool_file_identity(compiler),
+            "node": provider_file_identity(Path(node) if node else None),
+            "compiler": provider_file_identity(compiler),
             "source": source,
             "configured": os.environ.get("REPOCTL_TYPESCRIPT_LIB", "").strip(),
         }
     if provider == "dart_analyzer":
-        from .graph_dart_provider import _dart_executable, _dart_sdk_path
+        from .graph_dart_provider import _dart_executable, dart_sdk_inputs
 
         dart, source = _dart_executable()
-        sdk = _dart_sdk_path(dart) if dart else ""
         dependencies = {}
-        for name in ("pubspec.yaml", "pubspec.lock"):
+        for name in ("pubspec.yaml", "pubspec.lock", "dart_semantics.dart"):
             record = _path_record(Path(__file__).with_name("providers") / name, logical_path=name)
             dependencies[name] = {key: record[key] for key in ("kind", "content_sha256") if key in record}
         return {
-            "executable": _tool_file_identity(Path(dart) if dart else None),
-            "sdk_version": _tool_file_identity(Path(sdk) / "version" if sdk else None),
+            **dart_sdk_inputs(dart),
             "dependencies": dependencies,
             "source": source,
         }
@@ -299,12 +282,12 @@ def _provider_tool_inputs(target: RepoTarget, provider: str, paths: set[str]) ->
         roslyn, source = _find_roslyn()
         mono = shutil.which("mono")
         return {
-            "mono": _tool_file_identity(Path(mono) if mono else None),
+            "mono": provider_file_identity(Path(mono) if mono else None),
             "roslyn": {
-                name: _tool_file_identity(roslyn / name) if roslyn else None
+                name: provider_file_identity(roslyn / name) if roslyn else None
                 for name in ("csi.exe", "Microsoft.CodeAnalysis.dll", "Microsoft.CodeAnalysis.CSharp.dll")
             },
-            "references": _tool_file_identity(_system_web_extensions()),
+            "references": provider_file_identity(_system_web_extensions()),
             "source": source,
             "configured": {
                 name: os.environ.get(name, "").strip()
@@ -312,7 +295,7 @@ def _provider_tool_inputs(target: RepoTarget, provider: str, paths: set[str]) ->
             },
         }
     interpreter = {
-        "executable": _tool_file_identity(Path(sys.executable)), "version": sys.version, "prefix": sys.prefix,
+        "executable": provider_file_identity(Path(sys.executable)), "version": sys.version, "prefix": sys.prefix,
     }
     if provider == "tree_sitter_structural":
         from importlib.metadata import PackageNotFoundError, version
@@ -347,39 +330,8 @@ def _provider_config_state(
     return files, digest_data({"files": records, "tools": tools}), tools
 
 
-def _knowledge_input_fingerprint(record: dict[str, Any]) -> str:
-    return digest_data(
-        {
-            "path": str(record.get("path") or ""),
-            "language": str(record.get("language") or ""),
-            "classification": str(record.get("classification") or ""),
-            "kind": str(record.get("kind") or ""),
-            "mode": str(record.get("mode") or ""),
-            "content_sha256": str(record.get("content_sha256") or ""),
-            "target": str(record.get("target") or ""),
-        }
-    )
-
-
-def _knowledge_input_records(
-    root: Path,
-    target: RepoTarget,
-    *,
-    previous: dict[str, dict[str, Any]] | None = None,
-) -> tuple[list[dict[str, object]], list[Problem]]:
-    previous = previous or {}
-    records: list[dict[str, object]] = []
-    knowledge_records, problems = knowledge_records_for_graph(root, repo_id=target.id)
-    for record in knowledge_records:
-        record_id = str(record.get("id") or "")
-        if record_id:
-            relative = f"docs/knowledge/records/{record_id}.json"
-            records.append(_path_record(root / relative, logical_path=relative, previous=previous.get(relative)))
-    by_path = {str(record.get("path") or ""): record for record in records if str(record.get("path") or "")}
-    return [by_path[path] for path in sorted(by_path)], [
-        Problem("warning", "graph_knowledge_unavailable", problem.message, problem.path, problem.code)
-        for problem in problems
-    ]
+def _knowledge_input_fingerprints(records: list[dict[str, Any]]) -> dict[str, str]:
+    return {record["record_path"]: record["content_sha256"] for record in records}
 
 
 def _provider_units(provider: str, target: RepoTarget, paths: set[str]) -> dict[str, str]:
@@ -407,7 +359,7 @@ def collect_graph_inputs(
     list[CodeIndexEntry],
     dict[str, Any],
     dict[str, Any],
-    list[Problem],
+    tuple[list[dict[str, Any]], list[Problem]],
 ]:
     previous_manifest = previous_manifest or {}
     previous_file_records = previous_manifest.get("file_records") if isinstance(previous_manifest.get("file_records"), dict) else {}
@@ -492,33 +444,20 @@ def collect_graph_inputs(
             "units": _provider_units(provider, target, paths),
         }
 
-    previous_knowledge_records = previous_manifest.get("knowledge_input_records") if isinstance(previous_manifest.get("knowledge_input_records"), dict) else {}
-    knowledge_records, knowledge_problems = _knowledge_input_records(
-        root,
-        target,
-        previous={str(path): value for path, value in previous_knowledge_records.items() if isinstance(value, dict)},
-    )
-    knowledge_input_records = {
-        str(record.get("path") or ""): record
-        for record in knowledge_records
-        if str(record.get("path") or "")
-    }
-    knowledge_input_fingerprints = {
-        path: _knowledge_input_fingerprint(record)
-        for path, record in knowledge_input_records.items()
-    }
+    knowledge_result = read_graph_knowledge(root, repo_id=target.id)
+    knowledge_input_fingerprints = _knowledge_input_fingerprints(knowledge_result[0])
     state = {
         "schema": GRAPH_STATE_SCHEMA,
         "schema_version": GRAPH_STATE_SCHEMA_VERSION,
         "repository": target.to_dict(),
         "code_index_input_version": CODE_INDEX_INPUT_VERSION,
+        "graph_relation_input_version": GRAPH_RELATION_INPUT_VERSION,
         "structured_relation_input_version": STRUCTURED_RELATION_INPUT_VERSION,
         "component_manifest_registry": component_manifest_registry.identity,
         "file_records": file_records,
         "file_fingerprints": file_fingerprints,
         "inventory_digest": digest_data(inventory_records),
         "knowledge_input_digest": digest_data(knowledge_input_fingerprints),
-        "knowledge_input_records": knowledge_input_records,
         "knowledge_input_fingerprints": knowledge_input_fingerprints,
         "providers": providers,
     }
@@ -526,13 +465,13 @@ def collect_graph_inputs(
         {
             key: value
             for key, value in state.items()
-            if key not in {"file_records", "knowledge_input_records"}
+            if key != "file_records"
         }
     )
     return index_result, provider_entries, state, {
         "changed_paths": sorted(changed_paths),
         "full_reindex": full_reindex,
-    }, knowledge_problems
+    }, knowledge_result
 
 
 def _state_dir(root: Path, target: RepoTarget, *, state_root: Path | None = None) -> Path:
@@ -549,20 +488,19 @@ def _state_path_label(root: Path, path: Path) -> str:
 
 
 def _read_materialization_json(root: Path, path: Path, target: RepoTarget) -> tuple[dict[str, Any] | None, str, Problem | None]:
-    if not path.exists():
-        return None, "missing", None
     try:
         text = path.read_text(encoding="utf-8")
+        data = json.loads(text)
+    except FileNotFoundError:
+        return None, "missing", None
     except (OSError, UnicodeError) as exc:
         return None, "unavailable", Problem(
             "error",
             "graph_materialization_unavailable",
-            f"materialized Graph state cannot be read: {exc}",
+            f"materialized Graph state cannot be read: {exc}; run {_graph_build_command(root, target)} --rebuild",
             _state_path_label(root, path),
         )
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         return None, "invalid", Problem(
             "error",
             "graph_materialization_invalid",
@@ -850,7 +788,7 @@ def _provider_result_from_dict(data: dict[str, Any], *, expected_provider: str) 
 
 
 def _snapshot_from_dict(data: dict[str, Any]) -> GraphSnapshot | None:
-    if data.get("schema") != "repoctl.graph.snapshot" or data.get("schema_version") != 2:
+    if data.get("schema") != GraphSnapshot.schema or data.get("schema_version") != GraphSnapshot.schema_version:
         return None
     repository = data.get("repository")
     sources = data.get("sources")
@@ -859,6 +797,9 @@ def _snapshot_from_dict(data: dict[str, Any]) -> GraphSnapshot | None:
     raw_edges = data.get("edges")
     capabilities = data.get("capabilities")
     if not isinstance(repository, dict) or not isinstance(sources, list) or not isinstance(completeness, dict) or not isinstance(raw_nodes, list) or not isinstance(raw_edges, list) or not isinstance(capabilities, list):
+        return None
+    if any(not isinstance(source, dict) or any(not isinstance(source.get(key), str)
+           for key in ("kind", "assertion", "digest")) for source in sources):
         return None
     nodes: list[GraphNode] = []
     for raw in raw_nodes:
@@ -888,20 +829,19 @@ def _snapshot_from_dict(data: dict[str, Any]) -> GraphSnapshot | None:
         )
     snapshot = GraphSnapshot(
         repository={str(key): str(value) for key, value in repository.items()},
-        sources=[source for source in sources if isinstance(source, dict)],
+        sources=sources,
         completeness=completeness,
         nodes=nodes,
         edges=edges,
-        schema="repoctl.graph.snapshot",
-        schema_version=2,
         capabilities=[str(value) for value in capabilities],
     ).with_digest()
     return snapshot if snapshot.snapshot_digest == str(data.get("snapshot_digest") or "") else None
 
 
 def _graph_build_command(root: Path, target: RepoTarget) -> str:
-    launcher = Path(__file__).resolve().parents[2] / "scripts/repoctl"
-    return shlex.join([str(launcher), "--workspace-root", str(root.resolve()), "graph", "build", "--repo-id", target.id])
+    command = ([sys.executable, "-E", "-P", "-B", "-m", "repoctl"] if __package__ == "repoctl"
+               else [str(Path(__file__).resolve().parents[2] / "scripts/repoctl")])
+    return shlex.join([*command, "--workspace-root", str(root.resolve()), "graph", "build", "--repo-id", target.id])
 
 
 def _validate_materialization_state(
@@ -995,6 +935,13 @@ def _read_graph_artifacts(
     assert manifest_data is not None
     if snapshot is None:
         assert snapshot_data is not None
+        if (snapshot_data.get("schema") == GraphSnapshot.schema and "schema_version" in snapshot_data
+                and snapshot_data["schema_version"] != GraphSnapshot.schema_version):
+            return None, [Problem(
+                "error", "graph_materialization_schema_mismatch",
+                f"materialized Graph snapshot schema is incompatible; run {_graph_build_command(root, target)} --rebuild",
+                _state_path_label(root, state_dir / "snapshot.json"),
+            )], "incompatible"
         snapshot = _snapshot_from_dict(snapshot_data)
     if snapshot is None:
         return None, [
@@ -1032,7 +979,6 @@ def _read_graph_artifacts(
         )
         if require_provider_results:
             return None, provider_problems, provider_status
-        provider_results = {}
         component_problems.extend(
             Problem(
                 "warning",
@@ -1061,8 +1007,13 @@ def load_materialized_graph(
         state_root=state_root,
         require_provider_results=False,
     )
+    refresh_command = _graph_build_command(root, target)
+    if status not in {"missing", "materialized"}:
+        refresh_command += " --rebuild"
     if materialized is None:
-        return None, problems, {"repository": target.to_dict(), "materialization": {"status": status}}
+        return None, problems, {"repository": target.to_dict(), "materialization": {
+            "status": status, "refresh_command": refresh_command,
+        }}
     meta = {
         "repository": target.to_dict(),
         "materialization": {
@@ -1070,7 +1021,7 @@ def load_materialized_graph(
             "input_digest": str(materialized.manifest.get("input_digest") or ""),
             "components": {
                 "relations": "available",
-                "provider_artifacts": "unavailable" if not materialized.provider_results else "available",
+                "provider_artifacts": "available" if status == "materialized" else "unavailable",
             },
         },
     }
@@ -1083,8 +1034,8 @@ def load_materialized_graph(
             provider_results=materialized.provider_results,
             component_manifest_registry=DEFAULT_COMPONENT_MANIFEST_REGISTRY,
         )
-        if freshness["status"] == "stale":
-            freshness["refresh_command"] = _graph_build_command(root, target)
+        if freshness["status"] != "current":
+            freshness["refresh_command"] = refresh_command
         meta["freshness"] = freshness
         meta["freshness_problems"] = [problem.to_dict() for problem in freshness_problems]
     return materialized.snapshot, problems, meta
@@ -1171,32 +1122,20 @@ def _collect_graph_freshness(
         }
         for item in inventory
     ]
-    previous_entries = {entry.path: entry for entry in _code_index_entries(snapshot)}
+    previous_file_types = {
+        node.identity.get("path"): (index.get("classification"), index.get("language"))
+        for node in snapshot.nodes if node.kind == "file" and (index := node.facts.get("index"))
+    }
     inventory_stale_paths = sorted(
-        item.path
-        for item in inventory
-        if (
-            (previous := previous_entries.get(item.path)) is not None
-            and (
-                previous.classification != item.classification
-                or previous.language != str(language_for_path(item.path))
-            )
-        )
+        item.path for item in inventory if item.path in previous_file_types
+        and previous_file_types[item.path] != (item.classification, str(language_for_path(item.path)))
     )
     previous_provider_states = manifest.get("providers") if isinstance(manifest.get("providers"), dict) else {}
     changed_provider_configs: dict[str, list[str]] = {}
     changed_provider_tools: list[str] = []
     missing_provider_artifacts = sorted(set(PROVIDER_LANGUAGES) - set(provider_results))
-    provider_stale_paths: dict[str, list[str]] = {
-        provider: sorted(
-            item.path
-            for item in inventory
-            if str(language_for_path(item.path)) in set(PROVIDER_LANGUAGES[provider])
-        )
-        for provider in missing_provider_artifacts
-    }
-    provider_state_changed = bool(missing_provider_artifacts)
-    for provider in PROVIDER_LANGUAGES:
+    provider_stale_paths: dict[str, list[str]] = {}
+    for provider, languages in PROVIDER_LANGUAGES.items():
         previous_state = previous_provider_states.get(provider) if isinstance(previous_provider_states.get(provider), dict) else {}
         current_config_files, current_config_digest, tool_inputs = _provider_config_state(target, provider, inventory_records)
         if previous_state.get("tool_inputs") != tool_inputs:
@@ -1210,31 +1149,17 @@ def _collect_graph_freshness(
         config_changed = str(previous_state.get("config_digest") or "") != current_config_digest
         input_version_changed = previous_state.get("input_version") != PROVIDER_INPUT_VERSIONS[provider]
         if config_changed or input_version_changed:
-            provider_state_changed = True
             changed_provider_configs[provider] = config_paths
-            result = provider_results.get(provider)
-            if result is not None:
-                provider_stale_paths[provider] = sorted(
-                    {
-                        *result.symbol_analyzed_paths,
-                        *result.call_analyzed_paths,
-                        *result.rpc_analyzed_paths,
-                        *result.symbol_failed_paths,
-                        *result.call_failed_paths,
-                        *result.rpc_failed_paths,
-                    }
-                )
-            else:
-                provider_stale_paths.setdefault(
-                    provider,
-                    sorted(
-                        item.path
-                        for item in inventory
-                        if str(language_for_path(item.path)) in set(PROVIDER_LANGUAGES[provider])
-                    ),
-                )
+        if config_changed or input_version_changed or provider in missing_provider_artifacts:
+            provider_stale_paths[provider] = sorted({
+                *previous_state.get("files", {}),
+                *(record["path"] for record in inventory_records
+                  if record["language"] in languages and record["classification"] != "excluded"),
+            })
+    provider_state_changed = bool(provider_stale_paths)
     graph_input_version_changed = (
         manifest.get("code_index_input_version") != CODE_INDEX_INPUT_VERSION
+        or manifest.get("graph_relation_input_version") != GRAPH_RELATION_INPUT_VERSION
         or manifest.get("structured_relation_input_version") != STRUCTURED_RELATION_INPUT_VERSION
         or manifest.get("component_manifest_registry") != component_manifest_registry.identity
     )
@@ -1260,18 +1185,9 @@ def _collect_graph_freshness(
         for path in stale_paths
         if path in current_classifications
     }
-    previous_knowledge_records = manifest.get("knowledge_input_records") if isinstance(manifest.get("knowledge_input_records"), dict) else {}
-    knowledge_records, knowledge_problems = _knowledge_input_records(
-        root,
-        target,
-        previous={str(path): value for path, value in previous_knowledge_records.items() if isinstance(value, dict)},
-    )
+    knowledge_records, knowledge_problems = read_graph_knowledge(root, repo_id=target.id)
     problems.extend(knowledge_problems)
-    current_root_fingerprints = {
-        str(record.get("path") or ""): _knowledge_input_fingerprint(record)
-        for record in knowledge_records
-        if str(record.get("path") or "")
-    }
+    current_root_fingerprints = _knowledge_input_fingerprints(knowledge_records)
     previous_root_fingerprints = manifest.get("knowledge_input_fingerprints") if isinstance(manifest.get("knowledge_input_fingerprints"), dict) else {}
     changed_root_paths = sorted(
         {
@@ -1567,41 +1483,37 @@ def _read_provider_results(
             )
         ]
     results: dict[str, SemanticProviderResult] = {}
+    problems: list[Problem] = []
     for provider in PROVIDER_LANGUAGES:
         path = state_dir / "providers" / f"{provider}.json"
         data, status, read_problem = _read_materialization_json(root, path, target)
         if read_problem is not None:
-            return {}, [read_problem]
+            problems.append(read_problem)
+            continue
         if data is None or status == "missing":
-            return {}, [
+            problems.append(
                 Problem(
                     "error",
                     "graph_materialization_incomplete",
                     f"materialized Graph provider cache is missing; run {_graph_build_command(root, target)} --rebuild",
                     _state_path_label(root, path),
                 )
-            ]
-        if str(expected.get(provider) or "") != digest_data(data):
-            return {}, [
-                Problem(
-                    "error",
-                    "graph_materialization_invalid",
-                    f"materialized Graph provider cache is invalid; run {_graph_build_command(root, target)} --rebuild",
-                    _state_path_label(root, path),
-                )
-            ]
-        result = _provider_result_from_dict(data, expected_provider=provider)
+            )
+            continue
+        result = (_provider_result_from_dict(data, expected_provider=provider)
+                  if expected.get(provider) == digest_data(data) else None)
         if result is None:
-            return {}, [
+            problems.append(
                 Problem(
                     "error",
                     "graph_materialization_invalid",
                     f"materialized Graph provider cache is invalid; run {_graph_build_command(root, target)} --rebuild",
                     _state_path_label(root, path),
                 )
-            ]
-        results[provider] = result
-    return results, []
+            )
+        else:
+            results[provider] = result
+    return results, problems
 
 
 def _provider_retry_paths(result: SemanticProviderResult | None, paths: set[str]) -> set[str]:
@@ -1647,7 +1559,7 @@ def materialize_graph(
     try:
         (
             index_result, provider_entries,
-            current, index_update, knowledge_problems,
+            current, index_update, knowledge_result,
         ) = collect_graph_inputs(
             root,
             target=target,
@@ -1684,7 +1596,7 @@ def materialize_graph(
         }
         if reused_manifest != previous_manifest:
             atomic_write(state_dir / "manifest.json", json.dumps(reused_manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-        return previous_snapshot, [*knowledge_problems, *source_problems], {
+        return previous_snapshot, [*knowledge_result[1], *source_problems], {
             "repository": target.to_dict(),
             "materialization": {
                 "status": "reused",
@@ -1768,6 +1680,7 @@ def materialize_graph(
         root,
         target=target,
         code_index_result=index_result,
+        knowledge_result=knowledge_result,
         cached_semantic_results=results,
         initial_imports=initial_imports,
         component_manifest_registry=component_manifest_registry,

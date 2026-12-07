@@ -388,12 +388,28 @@ def test_rust_scoped_module_call_graph_end_to_end(tmp_path,monkeypatch,capsys) -
 
 
 def test_kotlin_keeps_only_intact_type_headers_when_parser_cannot_read_body(tmp_path: Path) -> None:
-    target = RepoTarget("main", tmp_path, "repos", RepositoryIdentitySource.RESERVED)
+    from tests.repoctl.repository.test_repositories import init_repo
+    from tools.repoctl.graph import query_graph
+    from tools.repoctl.graph_store import materialize_graph
+
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    target = RepoTarget("main", repo, "repos", RepositoryIdentitySource.RESERVED)
     path = "Model.kt"
     source = "package sample\nclass Visible {\n fun broken() { val x = }\n}\nclass Bad : ??? { }\n"
-    (tmp_path / path).write_text(source)
-    entry = CodeIndexEntry(path, "repos/" + path, "java", "source", [], [], [])
-    result = build_tree_sitter_semantics(target=target, entries=[entry])
-    assert [(s.name, s.anchor.start_line) for s in result.symbols] == [("Visible", 2)]
-    assert result.symbol_failed_paths == result.call_failed_paths == (path,)
-    assert not result.calls
+    (repo / path).write_text(source)
+    snapshot, problems, _meta = materialize_graph(tmp_path, target=target)
+    assert snapshot is not None and not problems
+    assert [node.facts["provider"]["name"] for node in snapshot.nodes if node.kind == "symbol"] == ["Visible"]
+    assert not any(edge.kind == "CALLS" for edge in snapshot.edges)
+    for capability in ("symbols", "calls"):
+        assert snapshot.completeness["provider_coverage"][capability]["failed_paths"] == [path]
+
+    result, problems = query_graph(snapshot, symbol="Visible", in_file=path)
+    assert result is not None and not problems
+    assert result["query_status"] == "found"
+    assert result["matches"][0]["range"]["start_line"] == 2
+    for selector in ({"symbol": "Bad"}, {"callers_of": "Visible"}):
+        result, problems = query_graph(snapshot, in_file=path, **selector)
+        assert result is not None and not problems
+        assert result["query_status"] == "unavailable"

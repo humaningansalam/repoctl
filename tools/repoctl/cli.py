@@ -61,6 +61,9 @@ def _target(root: Path, args: argparse.Namespace):
 
 
 def _version_data() -> dict[str, str]:
+    if __package__ == "repoctl":
+        from importlib.metadata import version
+        return {"version": version("repoctl"), "runtime_root": str(Path(__file__).resolve().parent)}
     root = Path(__file__).resolve().parents[2]
     with (root / "pyproject.toml").open("rb") as handle:
         version = tomllib.load(handle)["project"]["version"]
@@ -110,8 +113,7 @@ def cmd_repo(args: argparse.Namespace) -> int:
 
 
 def _task_data(task: Any, *, full: bool = False) -> dict[str, Any]:
-    data = {"id": task.id, "title": task.title, "status": task.status,
-            "path": task.rel_path, "repo_id": task.repo_id, "parent": task.parent}
+    data: dict[str, Any] = task.identity()
     if full:
         data.update(frontmatter=task.frontmatter, body=task.body)
     return data
@@ -122,15 +124,19 @@ def _task_row(task: Any) -> str:
 
 
 def cmd_task_list(args: argparse.Namespace) -> int:
+    from .repositories import current_product
     from .tasks import CLOSED_STATUSES, load_tasks
+    root = _root(args)
     read_errors: list[Problem] = []
-    tasks = load_tasks(_root(args), problems=read_errors)
+    tasks = load_tasks(root, problems=read_errors)
     if args.status is not None:
         tasks = [task for task in tasks if task.status == args.status]
     elif not args.all:
         tasks = [task for task in tasks if task.status not in CLOSED_STATUSES]
     if args.repo_id is not None:
         tasks = [task for task in tasks if task.repo_id == args.repo_id]
+    elif (product := current_product(root)) is not None:
+        tasks = [task for task in tasks if not task.repo_id or task.repo_id == product.id]
     text = "\n".join(_task_row(task) for task in tasks) or ("No readable Tasks." if read_errors else "No Tasks.")
     return _emit(args, {"tasks": [_task_data(task) for task in tasks]}, read_errors,
                  text=text, exit_code=2 if read_errors else None)
@@ -148,10 +154,10 @@ def cmd_task_show(args: argparse.Namespace) -> int:
     return _emit(args, data, text=text, verbatim=bool(args.section) or not args.summary)
 
 
-def _emit_with_knowledge(args, root, data, text, *, task_id, repo_id, context, warnings=()):
-    from .knowledge_records import knowledge_for_task
+def _emit_with_knowledge(args, root, data, text, *, repo_id, context, warnings=()):
+    from .knowledge_records import related_knowledge
     try:
-        knowledge, issues = knowledge_for_task(root, task_id=task_id, repo_id=repo_id, context=context)
+        knowledge, issues = related_knowledge(root, repo_id=repo_id, context=context)
     except (OSError, UnicodeError, RepoctlError) as error:
         return _emit(args, data, warnings=[*warnings, Problem("warning", "knowledge_unavailable", str(error))],
                      text=text)
@@ -160,30 +166,39 @@ def _emit_with_knowledge(args, root, data, text, *, task_id, repo_id, context, w
         lines = []
         for entry in knowledge["records"]:
             source = entry["path"]
-            if entry.get("source_section"):
-                source += " § " + entry["source_section"]
             suffix = "…" if entry["claim_truncated"] else ""
             lines.append(f"- {entry['id']} ({source}): {entry['claim']}{suffix}")
+            if entry.get("source_paths"):
+                lines.append("  Sources: " + ", ".join(entry["source_paths"]))
         text += "\n\nKnowledge\n" + "\n".join(lines)
     return _emit(args, data, warnings=[*warnings, *issues], text=text)
 
 
 def cmd_task_resume(args: argparse.Namespace) -> int:
     from .markdown import section_ranges
-    from .tasks import OPEN_STATUSES, load_tasks, resolve_task, task_handoff_body
+    from .repositories import current_product
+    from .task_index import load_task_index, related_tasks
+    from .tasks import OPEN_STATUSES, load_task, resolve_task, task_handoff_body
     root = _root(args)
+    index = load_task_index(root)
     if args.task_id:
-        task = resolve_task(root, args.task_id)
+        task = resolve_task(root, args.task_id, identities=index.identities)
+        if args.repo_id is not None and task.repo_id != args.repo_id:
+            raise RepoctlError("The selected Task belongs to a different scope", code="task_scope_mismatch", path=task.rel_path)
     else:
-        read_errors: list[Problem] = []
-        candidates = [task for task in load_tasks(root, problems=read_errors) if task.status in OPEN_STATUSES]
+        read_errors = index.problems
+        candidates = [row["task"] for row in index.tasks if row["task"]["status"] in OPEN_STATUSES]
+        if args.repo_id is not None:
+            candidates = [task for task in candidates if task["repo_id"] == args.repo_id]
+        elif (product := current_product(root)) is not None:
+            candidates = [task for task in candidates if not task["repo_id"] or task["repo_id"] == product.id]
         if len(candidates) != 1 or read_errors:
             text = "Could not read all Tasks." if read_errors else "No live Tasks."
             if candidates:
-                text = "Select a Task by ID.\n" + "\n".join(map(_task_row, candidates))
-            return _emit(args, {"task": None, "candidates": [_task_data(task) for task in candidates]},
+                text = "Select a Task by ID.\n" + "\n".join("{id} {status} {title}".format_map(task) for task in candidates)
+            return _emit(args, {"task": None, "candidates": candidates},
                          read_errors, text=text, exit_code=2 if read_errors else None)
-        task = candidates[0]
+        task = load_task(root / candidates[0]["path"], root, require_id=False)
     warnings: list[Problem] = []
     try:
         handoff = task_handoff_body(task)
@@ -204,25 +219,52 @@ def cmd_task_resume(args: argparse.Namespace) -> int:
         headings = Counter(section.heading for section in section_ranges(task.body))
         data["sections"] = [name.removeprefix("## ") for name, count in headings.items()
                             if count == 1 and not (name == "## Handoff" and handoff)]
-    return _emit_with_knowledge(args, root, data, f"{heading}\n\n{handoff or task.body}",
-                                task_id=task.id, repo_id=task.repo_id, context=f"{task.title}\n{handoff or ''}",
-                                warnings=warnings)
+    context = f"{task.title}\n{handoff or ''}"
+    text = f"{heading}\n\n{handoff or task.body}"
+    related = related_tasks(index, task, context=context)
+    data["related_tasks"] = {"records": related}
+    if related and not args.json:
+        text += "\n\nRelated Tasks\n" + "\n".join(
+            "- {id} {title} ({path})".format_map(entry) for entry in related)
+    text = _offer_knowledge_promotion(data, text, task.id, task.rel_path, task.body)
+    warnings.extend(Problem("warning", problem.code, problem.message, problem.path) for problem in index.problems)
+    return _emit_with_knowledge(args, root, data, text, repo_id=task.repo_id, context=context, warnings=warnings)
+
+
+def _offer_knowledge_promotion(data: dict[str, Any], text: str, task_id: str, path: str, body: str) -> str:
+    from shlex import quote
+    from .knowledge_records import knowledge_promotion
+    if task_id and (promotion := knowledge_promotion(task_id, path, body)):
+        data["promotion"] = promotion
+        return text + f"\n\nPublish the Knowledge section with repoctl knowledge add --from-task {quote(task_id)}"
+    return text
 
 
 def _emit_task_edit(args, root, edit, status, text):
     from .markdown import parse_frontmatter, section_body
     data = {"task_id": edit.task_id, "path": edit.path, "status": status}
-    if status != "doing":
+    if status not in {"done", "doing"}:
         return _emit(args, data, text=text)
     fields, body = parse_frontmatter(edit.text)
+    if status == "done":
+        text = _offer_knowledge_promotion(data, text, edit.task_id, edit.path, body)
+        return _emit(args, data, text=text)
     try:
         handoff = section_body(body, "Handoff")
     except RepoctlError as error:
         if error.code not in {"missing_section", "duplicate_section"}:
             raise
         handoff = ""
-    return _emit_with_knowledge(args, root, data, text, task_id=edit.task_id, repo_id=fields.get("repo_id") or "",
+    return _emit_with_knowledge(args, root, data, text, repo_id=fields.get("repo_id") or "",
                                 context=f"{fields.get('title') or ''}\n{handoff}")
+
+
+def _task_product_id(root: Path, repo_id: str | None) -> str:
+    from .repositories import current_product, registered_repo_target
+    if repo_id:
+        return registered_repo_target(root, repo_id).id
+    product = current_product(root)
+    return product.id if product else ""
 
 
 def cmd_task_create(args: argparse.Namespace) -> int:
@@ -230,11 +272,9 @@ def cmd_task_create(args: argparse.Namespace) -> int:
     root = _root(args)
     body = _read_authored_text(root, args.body_file) if args.body_file else None
     with repoctl_lock(root):
-        if args.repo_id:
-            from .repositories import registered_repo_target
-            registered_repo_target(root, args.repo_id)
+        repo_id = _task_product_id(root, args.repo_id)
         edit = prepare_task_create(title=args.title, slug=args.slug, area=args.area, owner=args.owner,
-                                   parent=args.parent, repo_ref=args.repo_ref, repo_id=args.repo_id,
+                                   parent=args.parent, repo_ref=args.repo_ref, repo_id=repo_id,
                                    depends_on=args.depends_on, body=body, start=args.start)
         apply_task_edit(root, edit)
     return _emit_task_edit(args, root, edit, "doing" if args.start else "todo", f"Created {edit.task_id}: {edit.path}")
@@ -248,6 +288,17 @@ def _read_authored_text(root: Path, file: str) -> str:
 
 def _read_note_arg(root: Path, value: str | None, file: str | None) -> str:
     return (_read_authored_text(root, file) if file else value or "").strip()
+
+
+def cmd_task_handoff(args: argparse.Namespace) -> int:
+    from .tasks import apply_task_edit, prepare_task_handoff
+    root = _root(args)
+    message = _read_authored_text(root, args.body_file) if args.body_file else args.body
+    with repoctl_lock(root):
+        edit, status = prepare_task_handoff(root, args.task_id, message)
+        apply_task_edit(root, edit)
+    return _emit(args, {"task_id": edit.task_id, "path": edit.path, "status": status},
+                 text=f"Updated Handoff in {edit.path}")
 
 
 def cmd_task_transition(args: argparse.Namespace) -> int:
@@ -333,56 +384,54 @@ def _graph_for_query(args: argparse.Namespace):
     root = _root(args)
     target = _target(root, args)
     snapshot, problems, meta = load_materialized_graph(root, target=target, with_freshness=True)
-    problems.extend(Problem(**item) for item in meta.pop("freshness_problems", []))
-    return target, snapshot, problems, meta
+    for item in meta.pop("freshness_problems", []):
+        problems.append(Problem(**item))
+    freshness = meta.get("freshness", {})
+    if freshness.get("status") == "stale":
+        problems.append(Problem("warning", "graph_snapshot_stale",
+                                f"Refresh the saved Graph with {freshness['refresh_command']}"))
+    return root, target, snapshot, problems, meta
 
 
 def cmd_graph_query(args: argparse.Namespace) -> int:
-    from .graph import query_graph
+    from .graph import graph_query_selector, query_graph
     from .knowledge_records import observe_graph_knowledge
-    target, snapshot, problems, meta = _graph_for_query(args)
-    if snapshot is None:
-        return _emit(args, {"result": None, **meta}, problems)
-    freshness = meta["freshness"]
-    if any(p.severity == "error" for p in problems):
-        return _emit(args, {"result": None, "freshness": freshness}, problems)
-    keys = ("file", "import_ref", "symbol", "callers_of", "callees_of", "impact_file",
-            "impact_symbol", "in_file", "depth")
-    result, query_problems = query_graph(snapshot,
-                                        **{key: getattr(args, key) for key in keys})
+    selectors = ("file", "import_ref", "symbol", "callers_of", "callees_of", "impact_file", "impact_symbol")
+    values = {key: getattr(args, key) for key in selectors}
+    _, problem = graph_query_selector(values, depth=args.depth, in_file=args.in_file)
+    if problem:
+        return _emit(args, {"result": None}, [problem])
+    root, _, snapshot, problems, meta = _graph_for_query(args)
+    if snapshot is None or any(p.severity == "error" for p in problems):
+        return _emit(args, {"result": None, "query_status": "unavailable", **meta}, problems)
+    result, query_problems = query_graph(snapshot, in_file=args.in_file, depth=args.depth, **values)
     problems.extend(query_problems)
     if result:
-        live_warnings = observe_graph_knowledge(_root(args), result.get("nodes", []))
+        live_warnings = observe_graph_knowledge(root, result.get("nodes", []))
         result["warnings"] = [*result.get("warnings", []), *(issue.to_dict() for issue in live_warnings)]
     warnings = list((result or {}).get("warnings", []))
-    if freshness.get("status") == "stale":
-        warnings.append({"code": "graph_snapshot_stale", "message": f"Sources changed since Graph was built; run {freshness['refresh_command']}"})
     data = {"result": result,
             "query_status": (result or {}).get("query_status", "unavailable"),
-            "repository": target.to_dict(), "snapshot_digest": snapshot.snapshot_digest,
+            "snapshot_digest": snapshot.snapshot_digest,
             "completeness": (result or {}).get("completeness", snapshot.completeness),
-            "freshness": freshness,
-            "materialization": meta.get("materialization", {})}
+            **meta}
     return _emit(args, data, problems, warnings)
 
 
 def cmd_graph_workflow(args: argparse.Namespace) -> int:
-    from .graph_workflow import query_graph_workflow
-    target, snapshot, problems, meta = _graph_for_query(args)
-    if snapshot is None:
-        return _emit(args, {"result": None, **meta}, problems)
-    freshness = meta["freshness"]
-    if any(p.severity == "error" for p in problems):
-        return _emit(args, {"result": None, "freshness": freshness}, problems)
-    result = query_graph_workflow(snapshot, target=target, route=args.route or "",
-                                  symbol=args.symbol or "", in_file=args.in_file, freshness=freshness)
+    from .graph_workflow import query_graph_workflow, workflow_selector_problem
+    selector = {"route": args.route or "", "symbol": args.symbol or "", "in_file": args.in_file}
+    if problem := workflow_selector_problem(**selector):
+        result = {"status": "invalid", "problem": problem}
+        return _emit(args, {"result": result, "query_status": "invalid"}, [Problem("error", "graph_workflow_invalid", problem)])
+    _, target, snapshot, problems, meta = _graph_for_query(args)
+    if snapshot is None or any(p.severity == "error" for p in problems):
+        return _emit(args, {"result": None, "query_status": "unavailable", **meta}, problems)
+    result = query_graph_workflow(snapshot, target=target, freshness=meta["freshness"], **selector)
     if result["status"] in {"invalid", "ambiguous"}:
         problems.append(Problem("error", "graph_workflow_" + result["status"],
                                 result["problem"] if result["status"] == "invalid" else result["warnings"][0]))
-    data = {"result": result, "query_status": result["status"], "repository": target.to_dict(),
-             "completeness": snapshot.completeness,
-            "materialization": meta.get("materialization", {}),
-            "freshness": freshness}
+    data = {"result": result, "query_status": result["status"], "completeness": snapshot.completeness, **meta}
     warnings = [{"code": "graph_workflow_partial", "message": message} for message in result.get("warnings", [])]
     return _emit(args, data, problems, warnings)
 
@@ -403,19 +452,36 @@ def cmd_knowledge(args: argparse.Namespace) -> int:
     query_scope = repo_id if args.repo_id or args.workspace else None
     warnings: list[Any] = []
     if operation == "add":
+        if args.section is not None and args.from_task is None:
+            raise RepoctlError("--section requires --from-task", code="argparse_error")
         claim = _read_note_arg(root, args.claim, args.claim_file)
         reason = _read_note_arg(root, args.reason, args.reason_file)
         with repoctl_lock(root):
-            if repo_id:
-                from .repositories import registered_repo_target
+            from .repositories import current_product, registered_repo_target
+            task = None
+            if args.from_task is not None:
+                from .tasks import resolve_task
+                task = resolve_task(root, args.from_task)
+                if not args.workspace and args.repo_id is None:
+                    product = current_product(root)
+                    repo_id = product.id if product else task.repo_id
+                if repo_id != task.repo_id:
+                    raise RepoctlError("The Task belongs to a different scope", code="task_scope_mismatch", path=task.rel_path)
+                if repo_id:
+                    registered_repo_target(root, repo_id)
+            elif repo_id:
                 registered_repo_target(root, repo_id)
+            elif not args.workspace:
+                product = current_product(root)
+                repo_id = product.id if product else ""
             data, problems, warnings = add_knowledge_record(
                 root, repo_id=repo_id, kind=args.kind, claim=claim, reason=reason,
-                sources=args.source, applies_to=args.applies_to, replaces=args.replaces, author=args.author)
+                sources=args.source, applies_to=args.applies_to, replaces=args.replaces, author=args.author,
+                from_task=task, section=args.section if args.section is not None else "Knowledge")
     elif operation == "show":
         data, problems = show_knowledge_record(root, record_id=args.record_id, repo_id=query_scope)
     elif operation == "check":
-        data, problems = check_knowledge_records(root, repo_id=query_scope)
+        data, problems = check_knowledge_records(root, repo_id=query_scope, include_superseded=args.include_superseded)
     elif operation == "query":
         data, problems, warnings = query_knowledge_records(root, repo_id=query_scope, query=args.query,
                 include_superseded=args.include_superseded, limit=args.limit)
@@ -457,6 +523,7 @@ def build_parser() -> argparse.ArgumentParser:
         pair = child.add_mutually_exclusive_group(required=required)
         pair.add_argument(f"--{name}", default="", help=f"{name.replace('-', ' ')} text")
         pair.add_argument(f"--{name}-file", default="", help=f"UTF-8 file containing {name.replace('-', ' ')}")
+        return pair
 
     command(groups, "version", "version", cmd_version, "Show runtime version.")
     debug = group("debug", "Inspect workspace command diagnostics.")
@@ -496,10 +563,14 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("--section", help="read one named Markdown section")
     resume = command(task, "resume", "task.resume", cmd_task_resume, "Read the Handoff and current blocker, or list available Tasks. Use --full for the entire selected document.")
     resume.add_argument("task_id", nargs="?", help="Task ID or document path")
+    resume.add_argument("--repo-id", help="filter unselected Task candidates by product")
     full(resume)
+    handoff = command(task, "handoff", "task.handoff", cmd_task_handoff, "Save the current next step without changing Task status.")
+    handoff.add_argument("task_id", help="Task ID or document path")
+    text_input(handoff, "body", required=True)
     for name, help in (
         ("start", "Set a Task to doing."),
-        ("finish", "Mark a Task done without moving its document."),
+        ("finish", "Mark a Task done and optionally record its Result."),
         ("cancel", "Mark a Task canceled without moving its document."),
         ("block", "Set a Task to blocked."),
     ):
@@ -528,14 +599,14 @@ def build_parser() -> argparse.ArgumentParser:
     build = command(graph, "build", "graph.build", cmd_graph_build, "Build or refresh Graph from source files.")
     scope(build, workspace=False)
     full(build)
-    build.add_argument("--rebuild", action="store_true", help="rebuild provider caches")
-    query = command(graph, "query", "graph.query", cmd_graph_query, "Query indexed files, symbols and relationships.")
+    build.add_argument("--rebuild", action="store_true", help="regenerate the Graph and text index")
+    query = command(graph, "query", "graph.query", cmd_graph_query, "Read files, symbols and relationships from the saved Graph.")
     scope(query, workspace=False)
     for name in ("file", "symbol", "callers-of", "callees-of", "impact-file", "impact-symbol", "in-file"):
         query.add_argument(f"--{name}", default="", help=f"{name.replace('-', ' ')} selector")
     query.add_argument("--import", dest="import_ref", default="", help="import selector")
     query.add_argument("--depth", type=int, default=1, help="relationship traversal depth")
-    workflow = command(graph, "workflow", "graph.workflow", cmd_graph_workflow, "Locate route or symbol implementation and relevant tests.")
+    workflow = command(graph, "workflow", "graph.workflow", cmd_graph_workflow, "Locate route or symbol implementation and tests using the saved Graph.")
     scope(workflow, workspace=False)
     selector = workflow.add_mutually_exclusive_group(required=True)
     selector.add_argument("--route", help="HTTP route literal")
@@ -555,7 +626,9 @@ def build_parser() -> argparse.ArgumentParser:
         scope(child)
         if name == "add":
             child.add_argument("--kind", default="", help="optional free-form record kind")
-            text_input(child, "claim", required=True)
+            claim = text_input(child, "claim", required=True)
+            claim.add_argument("--from-task", help="promote an authored Task section by ID or document path")
+            child.add_argument("--section", help="exact Task section heading to promote (default: Knowledge)")
             text_input(child, "reason")
             child.add_argument("--source", action="append", default=[], help="workspace-relative source; repeat as needed")
             child.add_argument("--applies-to", action="append", default=[], help="repository-relative file; repeat as needed")
@@ -563,6 +636,8 @@ def build_parser() -> argparse.ArgumentParser:
             child.add_argument("--author", default="", help="record author")
         elif name == "show":
             child.add_argument("record_id", help="Knowledge record ID")
+        elif name == "check":
+            child.add_argument("--include-superseded", action="store_true", help="also check historical citations")
         elif name == "query":
             child.add_argument("query", help="search text")
             child.add_argument("--include-superseded", action="store_true", help="include replaced records")
@@ -590,7 +665,9 @@ def main(argv: list[str] | None = None) -> int:
         if error.name not in {"markdown_it", "mdurl"}:
             raise
         runtime = Path(__file__).resolve().parents[2]
-        message = f"Missing runtime dependency {error.name}. Run 'uv sync --locked --no-dev' in {runtime}."
+        repair = ("Reinstall the repoctl package with its dependencies." if __package__ == "repoctl" else
+                  f"Run 'uv sync --locked --no-dev' in {runtime}.")
+        message = f"Missing runtime dependency {error.name}. {repair}"
         return _emit(args, {}, [Problem("error", "runtime_dependency_missing", message)], exit_code=2)
     except (RepoctlError, OSError, UnicodeError, ValueError) as error:
         args.command = getattr(error, "command", "") or args.command

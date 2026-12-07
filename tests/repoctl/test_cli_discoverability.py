@@ -195,7 +195,7 @@ def test_full_resume_preserves_repeated_handoffs_and_reports_the_ambiguity(tmp_p
     assert path.read_bytes() == original
 
 
-def test_starting_work_recalls_the_previous_task_result(tmp_path: Path, capsys) -> None:
+def test_starting_work_recalls_authored_knowledge_but_finish_does_not_publish_it(tmp_path: Path, capsys) -> None:
     root = ["--workspace-root", str(tmp_path)]
 
     def command(*parts):
@@ -203,12 +203,14 @@ def test_starting_work_recalls_the_previous_task_result(tmp_path: Path, capsys) 
         return json.loads(capsys.readouterr().out)["data"]
 
     previous = command("task", "create", "Snapshot recovery")
-    command("task", "finish", previous["task_id"], "--summary", "Replay events above the snapshot watermark.")
+    command("task", "finish", previous["task_id"], "--summary", "Ran the snapshot recovery test.")
+    assert command("knowledge", "status")["record_count"] == 0
+    saved = command("knowledge", "add", "--claim", "Replay events above the snapshot watermark.")
     immediate = command("task", "create", "Snapshot recovery follow-up", "--start")
     pending = command("task", "create", "Check the snapshot watermark")
     assert "knowledge" not in pending
     started = command("task", "start", pending["task_id"])
     for result in (immediate, started, command("task", "resume", pending["task_id"])):
         found = result["knowledge"]["records"]
-        assert [item["path"] for item in found] == [previous["path"]]
-        assert "Replay events" in found[0]["claim"]
+        assert [item["path"] for item in found] == [saved["record_path"]]
+        assert found[0]["claim"] == saved["record"]["claim"]

@@ -177,7 +177,9 @@ def test_adoption_preserves_settings_edited_during_discovery(tmp_path: Path, mon
     assert settings.read_bytes() == edited
 
 
-def test_linked_checkouts_remain_selectable_when_the_primary_is_outside_the_workspace(tmp_path: Path) -> None:
+def test_linked_checkouts_remain_selectable_when_the_primary_is_outside_the_workspace(tmp_path: Path, monkeypatch) -> None:
+    from tools.repoctl.io import find_workspace_root
+
     primary = tmp_path / "source"
     workspace = tmp_path / "workspace"
     init_repo(primary)
@@ -192,6 +194,10 @@ def test_linked_checkouts_remain_selectable_when_the_primary_is_outside_the_work
         expected.append(rel)
         assert [candidate.display_path for candidate in repo_layout(workspace).candidates] == expected
     assert not adopt_repositories(workspace, path="repos/second", repo_id="product").candidates
+    monkeypatch.delenv("REPOCTL_WORKSPACE_ROOT", raising=False)
+    monkeypatch.chdir(workspace / "repos/second")
+    assert find_workspace_root() == workspace
+    assert require_repo_target(workspace).id == "product"
 
 
 def test_explicit_paths_do_not_require_a_repos_directory(tmp_path: Path) -> None:
@@ -216,14 +222,38 @@ def test_registered_repo_remains_usable_when_an_unregistered_repo_exists(
 
 
 def test_multiple_registered_repositories_require_an_explicit_selector(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch, capsys,
 ) -> None:
+    from tools.repoctl.cli import main
+    from tools.repoctl.io import find_workspace_root
+
+    init_repo(tmp_path)
+    monkeypatch.delenv("REPOCTL_WORKSPACE_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
     for name in ("web", "api"):
         init_repo(tmp_path / "repos" / name)
     adopt_repositories(tmp_path, all_candidates=True)
     with pytest.raises(RepoctlError, match="repo-id"):
         require_repo_target(tmp_path)
     assert require_repo_target(tmp_path, repo_id="api").display_path == "repos/api"
+    web = tmp_path / "repos/web"
+    # Offline siblings retain their registration and cannot take over this checkout.
+    (tmp_path / "repos/api").rename(tmp_path / "offline")
+    (web / "src").mkdir()
+    monkeypatch.chdir(web / "src")
+    assert find_workspace_root() == tmp_path
+    assert require_repo_target(tmp_path).id == "web"
+    with pytest.raises(RepoctlError) as unavailable:
+        require_repo_target(tmp_path, repo_id="api")
+    assert unavailable.value.code == "repository_git_unavailable"
+    assert main(["task", "create", "Review rendering", "--json"]) == 0
+    created = json.loads(capsys.readouterr().out)["data"]
+    content = (tmp_path / created["path"]).read_text()
+    assert 'repo_id: "web"' in content
+    assert main(["knowledge", "add", "--claim", "Rendering is synchronous", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["record"]["repo_id"] == "web"
+    assert main(["task", "resume", created["task_id"], "--repo-id", "api", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["problems"][0]["code"] == "task_scope_mismatch"
 
 
 @pytest.mark.parametrize("relative", ["../elsewhere", "/elsewhere"])
@@ -341,18 +371,18 @@ def test_working_tree_identity_reports_failed_reads_without_inventing_content(tm
     init_repo(tmp_path / "repos")
     source = tmp_path / "repos/app.py"
     source.write_text("value = 1\n")
-    original_read = Path.read_bytes
+    original_open = Path.open
 
-    def read(path):
-        if path != source:
-            return original_read(path)
+    def open_file(path, *args, **kwargs):
+        if path != source or args != ("rb",):
+            return original_open(path, *args, **kwargs)
         if failure == "unreadable":
             raise PermissionError("source cannot be read")
-        content = original_read(path)
+        stream = original_open(path, *args, **kwargs)
         path.write_text("value = 2\n")
-        return content
+        return stream
 
-    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(Path, "open", open_file)
     records, state = repo_file_state_records(tmp_path, paths=["app.py"])
     assert records == {}
     assert not state.available

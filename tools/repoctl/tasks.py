@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from .io import Problem, RepoctlError, publish_text
 from .markdown import (
-    escape_inline_text, parse_frontmatter, plain_text_block, record_section_entry,
+    escape_inline_text, insert_document_block, parse_frontmatter, plain_text_block, record_section_entry,
     replace_frontmatter_line, section_body, section_ranges,
 )
 
@@ -54,6 +54,15 @@ class Task:
     @property
     def repo_id(self) -> str:
         return str(self.frontmatter.get("repo_id") or "")
+
+
+    def identity(self) -> dict[str, str]:
+        return {"id": self.id, "title": self.title, "status": self.status,
+                "path": self.rel_path, "repo_id": self.repo_id, "parent": self.parent}
+
+
+def task_folders(root: Path) -> tuple[Path, Path]:
+    return root / "docs/tasks", root / "docs/archive/tasks"
 
 
 def _read_text(path: Path) -> str:
@@ -107,7 +116,7 @@ def load_task(path: Path, root: Path, *, require_id: bool = True) -> Task:
 
 def load_tasks(root: Path, *, problems: list[Problem] | None = None) -> list[Task]:
     tasks: list[Task] = []
-    for folder in (root / "docs/tasks", root / "docs/archive/tasks"):
+    for folder in task_folders(root):
         try:
             paths = sorted(path for path in folder.iterdir() if path.suffix == ".md")
         except FileNotFoundError:
@@ -150,11 +159,11 @@ def _read_task_ids(path: Path, root: Path) -> set[str]:
     return identities
 
 
-def resolve_task(root: Path, task_id: str) -> Task:
+def resolve_task(root: Path, task_id: str, *, identities: dict[Path, list[str]] | None = None) -> Task:
     raw = str(task_id).strip()
     if not raw or any(character in raw for character in "\x00\r\n"):
         raise RepoctlError("Task reference is empty or contains a control character", code="invalid_task_reference")
-    folders = (root / "docs/tasks", root / "docs/archive/tasks")
+    folders = task_folders(root)
     reference = raw.replace("\\", "/").removeprefix("./")
 
     is_document_path = reference.endswith(".md") and "/" in reference
@@ -170,16 +179,19 @@ def resolve_task(root: Path, task_id: str) -> Task:
     filename_matches: set[Path] = set()
     # Generated and human-authored filenames have equal standing. Inspect all
     # identities, then read the selected body; unrelated damage does not block it.
-    for folder in folders:
-        for path in sorted(folder.glob("*.md")):
-            if path.name == reference and (path.is_file() or path.is_symlink()):
-                filename_matches.add(path)
+    paths = (path for folder in folders for path in sorted(folder.glob("*.md"))) if identities is None else identities
+    for path in paths:
+        if path.name == reference and (path.is_file() or path.is_symlink()):
+            filename_matches.add(path)
+        if identities is None:
             try:
-                identities = _read_task_ids(path, root)
+                path_ids = _read_task_ids(path, root)
             except (RepoctlError, OSError, UnicodeError):
                 continue
-            if raw in identities and not _v1_task_form(root, path, raw):
-                id_matches.add(path)
+        else:
+            path_ids = identities[path]
+        if raw in path_ids and not _v1_task_form(root, path, raw):
+            id_matches.add(path)
     if len(id_matches) > 1:
         raise RepoctlError(f"Task id is ambiguous: {raw}", code="duplicate_task_id")
     matches = filename_matches | id_matches
@@ -215,6 +227,8 @@ def apply_task_edit(root: Path, edit: TaskEdit) -> None:
     _contained_path(root, path)
     publish_text(path, edit.text, original_text=edit.original_text,
                  changed_code="task_changed", display_path=edit.path)
+    from .task_index import refresh_task_index_entry
+    refresh_task_index_entry(root, edit.path)
 
 
 def utc_stamp() -> str:
@@ -289,6 +303,38 @@ def _prepare_status_change(task: Task, status: str, *, note: str = "") -> TaskEd
     return TaskEdit(task.id, task.rel_path, text, original)
 
 
+def prepare_task_handoff(root: Path, task_id: str, message: str) -> tuple[TaskEdit, str]:
+    """Replace the pending handoff without touching status or neighboring sections."""
+    task = _open_task(root, task_id)
+    if not message.strip():
+        raise RepoctlError("A Handoff needs a next step or current state", code="empty_handoff")
+    if section_ranges(message):
+        raise RepoctlError("Handoff cannot introduce a Task section", code="invalid_handoff", path=task.rel_path)
+    body = task.body
+    sections = section_ranges(body)
+    matches = [section for section in sections if section.heading == "## Handoff"]
+    if len(matches) > 1:
+        raise RepoctlError("The Task has multiple Handoff sections", code="duplicate_section", path=task.rel_path)
+    if matches:
+        section = matches[0]
+        original = body[:section.body_start] + body[section.end:]
+        position = section.body_start
+        block = message.strip("\r\n")
+    else:
+        original = body
+        position = len(body)
+        block = "## Handoff\n\n" + message.strip("\r\n")
+    updated, _ = insert_document_block(original, position, block)
+    expected = [section.heading for section in sections]
+    if not matches:
+        expected.append("## Handoff")
+    if [section.heading for section in section_ranges(updated)] != expected:
+        raise RepoctlError("Handoff would consume or introduce a Task section; check its headings and fences",
+                           code="invalid_handoff", path=task.rel_path)
+    text = _replace_task_body(task.source_text, body, updated)
+    return TaskEdit(task.id, task.rel_path, text, task.source_text), task.status
+
+
 def prepare_task_start(root: Path, task_id: str) -> TaskEdit:
     return _prepare_status_change(_open_task(root, task_id), "doing")
 
@@ -305,6 +351,16 @@ def prepare_task_block(root: Path, task_id: str, *, reason: str = "") -> TaskEdi
     return _prepare_status_change(_open_task(root, task_id), "blocked", note=reason)
 
 
+def _replace_task_body(text: str, body: str, updated: str) -> str:
+    prefix = text[:len(text) - len(body)]
+    if not re.search(r"\r\n?|\n", body) and (line_end := re.search(r"\r\n?|\n", prefix)):
+        newline = line_end.group()
+        updated = updated.replace("\n", newline)
+        if not prefix.endswith(("\r", "\n")):
+            prefix += newline
+    return prefix + updated
+
+
 def _record_lifecycle_note(text: str, message: str, *, status: str) -> str:
     message = re.sub(r"\r\n?|\n", "\n", message.strip("\r\n"))
     heading = "Result" if status == "done" else "Execution Log"
@@ -312,7 +368,7 @@ def _record_lifecycle_note(text: str, message: str, *, status: str) -> str:
     if status != "done":
         entry = f"{utc_stamp()}: {entry}"
     _, body = parse_frontmatter(text)
-    return text[:len(text) - len(body)] + record_section_entry(body, heading, entry)
+    return _replace_task_body(text, body, record_section_entry(body, heading, entry))
 
 
 def task_handoff_body(task: Task) -> str | None:

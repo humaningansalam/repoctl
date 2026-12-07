@@ -83,3 +83,30 @@ def test_task_command_reports_missing_core_dependency_in_the_json_contract(tmp_p
     assert payload["command"] == "task.list" and not payload["ok"]
     assert payload["problems"][0]["code"] == "runtime_dependency_missing"
     assert "uv sync --locked --no-dev" in payload["problems"][0]["message"]
+
+
+def test_installed_wheel_and_git_launcher_share_the_task_handoff(tmp_path: Path) -> None:
+    runtime = Path(__file__).resolve().parents[2]
+    dist = tmp_path / "dist"
+    subprocess.run(["uv", "build", "--wheel", "--out-dir", dist, runtime], cwd=tmp_path, check=True)
+    installed = tmp_path / "installed"
+    venv.EnvBuilder().create(installed)
+    subprocess.run(["uv", "pip", "install", "--python", installed / "bin/python", next(dist.glob("*.whl"))],
+                   cwd=tmp_path, check=True)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = {k: v for k, v in os.environ.items() if k not in {"PYTHON", "PYTHONPATH"}}
+
+    def run(executable: Path, *args: str) -> dict:
+        output = subprocess.check_output(
+            [executable, "--workspace-root", workspace, "task", *args, "--json"], cwd=workspace, env=env,
+        )
+        return json.loads(output)["data"]
+
+    launcher = runtime / "scripts/repoctl"
+    packaged = installed / "bin/repoctl"
+    task_id = run(launcher, "create", "Read the handoff")["task_id"]
+    run(packaged, "handoff", task_id, "--body", "Open the product README.")
+    assert run(launcher, "show", task_id, "--section", "Handoff") == run(packaged, "show", task_id, "--section", "Handoff")
+    assert run(packaged, "resume", task_id)["handoff"] == "Open the product README."

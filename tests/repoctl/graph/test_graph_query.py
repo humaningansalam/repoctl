@@ -41,6 +41,9 @@ def test_graph_query_file_returns_typed_subgraph(tmp_path: Path, monkeypatch, ca
         assert result["matches"][0]["component_ids"] == [
             "component:package.json:.:graph-query-fixture"
         ]
+        assert result["query"] == {"type": "file", "path": "src/app.py"}
+        assert any(node["id"] == file_id("main", "src/app.py") for node in result["nodes"])
+        assert any(edge["kind"] == "CONTAINS" and edge["to"] == file_id("main", "src/app.py") for edge in result["edges"])
 
         assert main(["graph", "query", "--file", "repos/src/app.py", "--json"]) == 1
         ambiguous_path = json.loads(capsys.readouterr().out)
@@ -50,14 +53,6 @@ def test_graph_query_file_returns_typed_subgraph(tmp_path: Path, monkeypatch, ca
         assert main(["graph", "query", "--file", "repos/only.py", "--json"]) == 0
         exact_repo_path = json.loads(capsys.readouterr().out)["data"]["result"]
         assert exact_repo_path["query"] == {"type": "file", "path": "repos/only.py"}
-
-        assert main(["graph", "query", "--file", "src/app.py", "--json"]) == 0
-
-        repeated_payload = json.loads(capsys.readouterr().out)
-        result = repeated_payload["data"]["result"]
-        assert result["query"] == {"type": "file", "path": "src/app.py"}
-        assert any(node["id"] == file_id("main", "src/app.py") for node in result["nodes"])
-        assert any(edge["kind"] == "CONTAINS" and edge["to"] == file_id("main", "src/app.py") for edge in result["edges"])
 
         assert main(["graph", "query", "--symbol", "api_error", "--in-file", "../outside.py", "--json"]) == 1
         invalid_in_file = json.loads(capsys.readouterr().out)
@@ -75,35 +70,8 @@ def test_graph_query_file_returns_typed_subgraph(tmp_path: Path, monkeypatch, ca
 
     assert product_reads == []
 
-    provider_path = tmp_path / ".repoctl-state/graph/main/providers/python_ast.json"
-    removed_provider_path = provider_path.with_suffix(".removed")
-    provider_path.rename(removed_provider_path)
-    assert main(["graph", "query", "--file", "src/app.py", "--json"]) == 0
-    incomplete = json.loads(capsys.readouterr().out)
-    assert incomplete["data"]["materialization"]["status"] == "materialized_degraded"
-    assert incomplete["data"]["materialization"]["components"]["relations"] == "available"
-    assert incomplete["data"]["materialization"]["components"]["provider_artifacts"] == "unavailable"
-    assert [warning["code"] for warning in incomplete["warnings"]].count("graph_provider_artifacts_unavailable") == 1
 
-    removed_provider_path.rename(provider_path)
-    provider_data = json.loads(provider_path.read_text(encoding="utf-8"))
-    provider_data["symbols"] = None
-    provider_path.write_text(json.dumps(provider_data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    manifest_path = tmp_path / ".repoctl-state/graph/main/manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["provider_result_digests"]["python_ast"] = digest_data(provider_data)
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-    assert main(["graph", "query", "--file", "src/app.py", "--json"]) == 0
-    invalid_materialization = json.loads(capsys.readouterr().out)
-    assert invalid_materialization["data"]["materialization"]["status"] == "materialized_degraded"
-    assert invalid_materialization["data"]["query_status"] == "found"
-    assert any(warning["code"] == "graph_provider_artifacts_unavailable" for warning in invalid_materialization["warnings"])
-
-
-
-
-def test_graph_reads_each_artifact_once_per_query_and_workflow(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_graph_readers_validate_saved_artifacts_once(tmp_path: Path, monkeypatch, capsys) -> None:
     from tools.repoctl import graph_store
 
     write_workspace(tmp_path)
@@ -111,6 +79,7 @@ def test_graph_reads_each_artifact_once_per_query_and_workflow(tmp_path: Path, m
     init_repo(repo)
     (repo / "app.py").write_text("def run(): return 1\n", encoding="utf-8")
     _materialize(tmp_path)
+    prefix = ["--workspace-root", str(tmp_path), "graph"]
     reads: Counter[Path] = Counter()
     read = graph_store._read_materialization_json
 
@@ -121,11 +90,40 @@ def test_graph_reads_each_artifact_once_per_query_and_workflow(tmp_path: Path, m
     monkeypatch.setattr(graph_store, "_read_materialization_json", observe)
     for args in (("query", "--file", "app.py"), ("workflow", "--symbol", "run")):
         reads.clear()
-        assert main(["--workspace-root", str(tmp_path), "graph", *args, "--json"]) == 0
+        assert main([*prefix, *args, "--json"]) == 0
         payload = json.loads(capsys.readouterr().out)
         assert payload["data"]["freshness"]["status"] == "current"
         assert {path.name for path in reads} >= {"manifest.json", "snapshot.json", "python_ast.json"}
         assert set(reads.values()) == {1}
+
+    state = tmp_path / ".repoctl-state/graph/main"
+    provider = state / "providers/python_ast.json"
+    provider_data = json.loads(provider.read_text(encoding="utf-8"))
+    provider.unlink()
+
+    def assert_degraded(cause: str) -> None:
+        assert main([*prefix, "query", "--file", "app.py", "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["query_status"] == "found"
+        materialization = payload["data"]["materialization"]
+        assert materialization["status"] == "materialized_degraded"
+        assert materialization["components"] == {"relations": "available", "provider_artifacts": "unavailable"}
+        assert payload["data"]["freshness"]["missing_provider_artifacts"] == ["python_ast"]
+        warnings = [item for item in payload["warnings"] if item["code"] == "graph_provider_artifacts_unavailable"]
+        assert len(warnings) == 1 and warnings[0]["cause_code"] == cause
+        assert warnings[0]["message"].endswith(" --rebuild")
+
+    assert_degraded("graph_materialization_incomplete")
+    assert not provider.exists()
+    provider_data["symbols"] = None
+    invalid_provider = json.dumps(provider_data)
+    provider.write_text(invalid_provider, encoding="utf-8")
+    manifest_path = state / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["provider_result_digests"]["python_ast"] = digest_data(provider_data)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert_degraded("graph_materialization_invalid")
+    assert provider.read_text(encoding="utf-8") == invalid_provider
 
 
 def test_graph_query_import_returns_declaring_files(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -189,16 +187,25 @@ def test_graph_query_reports_snapshot_freshness(tmp_path: Path, monkeypatch, cap
     init_repo(repo)
     (repo / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
     _materialize(tmp_path)
+    state = tmp_path / ".repoctl-state/graph/main"
+
+    def artifacts():
+        return {path: (path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes())
+                for path in state.rglob("*") if path.is_file()}
+
+    saved = artifacts()
     (repo / "app.py").write_text("def run():\n    return 2\n", encoding="utf-8")
     monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
 
-    assert main(["graph", "query", "--file", "app.py", "--json"]) == 0
-
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["data"]["freshness"]["status"] == "stale"
-    assert payload["data"]["freshness"]["knowledge_input_changed"] is False
-    assert payload["data"]["freshness"]["changed_paths"] == ["app.py"]
-    assert any(warning["code"] == "graph_snapshot_stale" for warning in payload["warnings"])
+    for reader, selector in (("query", ["--file", "app.py"]), ("workflow", ["--symbol", "run"])):
+        assert main(["graph", reader, *selector, "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["result"]
+        assert payload["data"]["freshness"]["status"] == "stale"
+        assert payload["data"]["freshness"]["knowledge_input_changed"] is False
+        assert payload["data"]["freshness"]["changed_paths"] == ["app.py"]
+        assert any(warning["code"] == "graph_snapshot_stale" for warning in payload["warnings"])
+        assert artifacts() == saved
 
 
 def test_graph_call_query_reports_defined_but_missing_provider_as_unavailable(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -317,12 +324,38 @@ def test_graph_recovery_command_selects_external_workspace_from_another_director
     write_workspace(root)
     init_repo(root / "repos")
     (root / "repos/app.py").write_text("def computed(): return 2\n")
-    args = ["--workspace-root", str(root), "graph", "query", "--symbol", "computed", "--json"]
+    graph = ["--workspace-root", str(root), "graph"]
+    for selector, code in [
+        (["query", "--file", "../app.py"], "graph_query_invalid_path"),
+        (["query", "--symbol", "computed", "--depth", "0"], "graph_query_invalid_depth"),
+        (["workflow", "--symbol", "computed", "--in-file", "/app.py"], "graph_workflow_invalid"),
+    ]:
+        assert main([*graph, *selector, "--json"]) == 1
+        assert json.loads(capsys.readouterr().out)["problems"][0]["code"] == code
+
+    args = [*graph, "query", "--symbol", "computed", "--json"]
     assert main(args) == 1
-    problem = json.loads(capsys.readouterr().out)["problems"][0]
-    command = shlex.split(problem["message"].split("; run ", 1)[1])
+    missing = json.loads(capsys.readouterr().out)
+    assert missing["problems"][0]["code"] == "graph_snapshot_missing"
+    command = shlex.split(missing["data"]["materialization"]["refresh_command"])
     assert command[1:3] == ["--workspace-root", str(root)]
     assert Path(command[0]).is_absolute()
+    assert not (root / ".repoctl-state").exists()
     subprocess.run([*command, "--json"], cwd=tmp_path, check=True, capture_output=True)
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["data"]["query_status"] == "found"
+
+    snapshot_path = root / ".repoctl-state/graph/main/snapshot.json"
+    data = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    for text, status, code in [
+        (json.dumps({**data, "schema_version": -1}), "incompatible", "graph_materialization_schema_mismatch"),
+        ("{", "invalid", "graph_materialization_invalid"),
+    ]:
+        snapshot_path.write_text(text, encoding="utf-8")
+        assert main(args) == 1
+        failure = json.loads(capsys.readouterr().out)
+        assert failure["problems"][0]["code"] == code
+        assert failure["data"]["materialization"] == {
+            "status": status, "refresh_command": shlex.join([*command, "--rebuild"]),
+        }
+        assert snapshot_path.read_text(encoding="utf-8") == text

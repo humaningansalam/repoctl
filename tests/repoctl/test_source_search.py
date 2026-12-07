@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import sqlite3
 import subprocess
 from collections import Counter
 from pathlib import Path
@@ -56,6 +58,7 @@ def test_search_reads_actual_sources_and_keeps_records_separate(tmp_path: Path) 
     for path in (
         "docs/tasks/TASK-1.md", "docs/archive/tasks/TASK-2.md",
         "docs/archive/task-evidence/irrecoverable/T-2/task.md",
+        "docs/archive/work-logs/T-3--old-scheduling-run.md",
         "docs/evidence/run/before/docs/tasks/T-20261021--scheduler.md",
         "docs/evidence/run/before/docs/tasks/design-review.md",
         "docs/evidence/run/before/docs/archive/tasks/accepted.md",
@@ -102,23 +105,89 @@ def test_search_finds_tracked_bin_scripts_without_indexing_build_output(tmp_path
     assert indexed["results"] == live["results"]
 
 
-def test_indexed_search_and_live_scan_have_identical_results(tmp_path: Path) -> None:
+@pytest.mark.parametrize("query", ["verify token", "Cafe\N{COMBINING ACUTE ACCENT}"])
+def test_indexed_search_and_live_scan_have_identical_results(tmp_path: Path, query: str) -> None:
     target = _repository(tmp_path)
-    _write(tmp_path, "repos/src/auth.py", "def verifyToken(token):\n    return token == 'accepted'\n")
+    _write(tmp_path, "repos/src/auth.py", "def verifyToken(token):\n    return token == 'accepted'\n"
+           "def Cafe\N{COMBINING ACUTE ACCENT}(): pass\n")
     _write(tmp_path, "repos/tests/test_auth.py", "from src.auth import verifyToken\nassert verifyToken('accepted')\n")
-    _write(tmp_path, "docs/auth.md", "Token authentication uses a verifier.\n")
-    live, problems = search_sources(tmp_path, target=target, query="verify token", limit=-1)
+    _write(tmp_path, "docs/auth.md", "Token authentication uses a verifier. Cafe\n")
+    live, problems = search_sources(tmp_path, target=target, query=query, limit=-1)
     assert problems == []
     metadata, problems = materialize_source_index(tmp_path, target=target)
     assert problems == []
     assert metadata["files_indexed"] == 3
-    indexed, problems = search_sources(tmp_path, target=target, query="verify token", limit=-1)
+    indexed, problems = search_sources(tmp_path, target=target, query=query, limit=-1)
     assert problems == []
     assert indexed["results"] == live["results"]
     assert indexed["index"]["status"] == "current"
     reused, problems = materialize_source_index(tmp_path, target=target)
     assert problems == []
     assert reused["updated_paths"] == []
+
+
+def test_indexed_identifier_limit_only_reads_returned_bodies(tmp_path: Path, monkeypatch) -> None:
+    from tools.repoctl import source_search
+
+    target = _repository(tmp_path)
+    body = "// ExampleClient\n" * 100
+    for number in range(8):
+        _write(tmp_path, f"repos/file{number}.py", body)
+    _write(tmp_path, "repos/z.py", "# ExampleClient\nclass ExampleClient: pass\n" + body)
+    live, problems = search_sources(tmp_path, target=target, query="ExampleClient", limit=-1)
+    assert problems == []
+    assert live["results"][0]["path"] == "repos/z.py"
+    assert live["coverage"]["files_scanned"] == 9
+    assert live["coverage"]["source_bytes_scanned"] == sum(file.stat().st_size for file in target.root_path.glob("*.py"))
+    materialize_source_index(tmp_path, target=target)
+    statements = []
+
+    def traced_index(*args, **kwargs):
+        connection, problem = source_index.open_source_index(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection, problem
+
+    monkeypatch.setattr(source_search, "open_source_index", traced_index)
+    for limit in (0, 1, 4, -1):
+        statements.clear()
+        data, problems = search_sources(tmp_path, target=target, query="ExampleClient", limit=limit)
+        assert problems == []
+        expected = live["results"] if limit < 0 else live["results"][:limit]
+        assert data["results"] == expected
+        assert data["match_count"] == 9
+        assert data["coverage"]["files_scanned"] == 0
+        assert data["index"]["body_files_read"] == len(expected)
+        assert data["index"]["body_bytes_read"] == sum((tmp_path / row["path"]).stat().st_size for row in expected)
+        assert sum(statement.startswith("SELECT body") for statement in statements) == len(expected)
+
+
+def test_search_keeps_large_sources_out_of_reads_and_reports_partial_scope(tmp_path: Path, monkeypatch) -> None:
+    from tools.repoctl.io import MAX_SOURCE_BYTES
+
+    target = _repository(tmp_path)
+    body = "def Needle(): pass\n"
+    _write(tmp_path, "repos/ok.py", body)
+    large = target.root_path / "large.py"
+    with large.open("wb") as handle:
+        handle.truncate(MAX_SOURCE_BYTES + 1)
+    original_open = Path.open
+
+    def open_file(path, *args, **kwargs):
+        assert path != large
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_file)
+    for indexed in (False, True):
+        if indexed:
+            metadata, problems = materialize_source_index(tmp_path, target=target)
+            assert metadata["source_bytes_scanned"] == len(body)
+            assert [problem.code for problem in problems] == ["source_size_limit"]
+        data, problems = search_sources(tmp_path, target=target, query="Needle")
+        assert [problem.code for problem in problems] == ["source_size_limit"]
+        assert data["coverage"]["status"] == "partial"
+        assert data["coverage"]["skipped_files"] == [{"path": "repos/large.py", "reason": "size_limit"}]
+        assert data["coverage"]["source_bytes_scanned"] == (0 if indexed else len(body))
+        assert data["results"][0]["path"] == "repos/ok.py"
 
 
 def test_search_overlays_changed_added_and_deleted_files_without_writing(tmp_path: Path, monkeypatch) -> None:
@@ -247,17 +316,26 @@ def test_unreadable_source_reports_partial_coverage(tmp_path: Path, monkeypatch)
     assert data["results"][0]["path"] == "repos/readable.py"
 
 
-def test_corrupt_index_falls_back_without_rewriting_it(tmp_path: Path) -> None:
+@pytest.mark.parametrize("failure", ["corrupt", "old_version"])
+def test_unusable_index_falls_back_without_rewriting_it(tmp_path: Path, failure: str) -> None:
     target = _repository(tmp_path)
     _write(tmp_path, "repos/app.py", "needle = True\n")
     database = source_index_path(tmp_path, target)
-    database.parent.mkdir(parents=True)
-    database.write_bytes(b"invalid sqlite")
+    if failure == "corrupt":
+        database.parent.mkdir(parents=True)
+        database.write_bytes(b"invalid sqlite")
+    else:
+        materialize_source_index(tmp_path, target=target)
+        with sqlite3.connect(database) as connection:
+            value = json.loads(connection.execute("SELECT value FROM metadata WHERE key='identity'").fetchone()[0])
+            value["version"] = 1
+            connection.execute("UPDATE metadata SET value=? WHERE key='identity'", (json.dumps(value),))
+    before = database.read_bytes()
     data, problems = search_sources(tmp_path, target=target, query="needle")
     assert data["index"]["status"] == "live_scan"
     assert data["results"][0]["path"] == "repos/app.py"
     assert [problem.code for problem in problems] == ["source_index_unavailable"]
-    assert database.read_bytes() == b"invalid sqlite"
+    assert database.read_bytes() == before
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
@@ -295,12 +373,17 @@ def test_cold_search_keeps_utf8_split_at_binary_probe_boundary_and_skips_binary_
     assert document.text == text and skipped is None and problem is None
 
 
-def test_search_prefers_current_declaration_while_retaining_evidence(tmp_path: Path) -> None:
+def test_search_prefers_current_declaration_while_retaining_authored_evidence(tmp_path: Path) -> None:
     target = _repository(tmp_path)
     active = "repos/app/lib/client.dart"
     old = "repos/docs/evidence/snapshot/app/lib/client.dart"
     _write(tmp_path, active, "// ExampleClient details\n" * 8 + "final class ExampleClient {}\n")
     _write(tmp_path, old, "class ExampleClient {}\n")
+    authored = "repos/docs/evidence/host-validation/summary.md"
+    _write(tmp_path, authored, "ExampleClient results from the device run\n")
+    _write(tmp_path, "repos/docs/evidence/consumer/ios/Pods/Target Support Files/ExampleClient.modulemap", "module ExampleClient {}")
+    _write(tmp_path, "docs/evidence/run/.playwright-cli/page.md", "ExampleClient " * 300)
+    _write(tmp_path, "docs/.runtime/capture.md", "ExampleClient " * 300)
     _write(tmp_path, "repos/info.txt", "ExampleClient " * 300)
     for indexed in (False, True):
         if indexed:
@@ -309,7 +392,11 @@ def test_search_prefers_current_declaration_while_retaining_evidence(tmp_path: P
         assert not problems
         assert data["results"][0]["path"] == active
         assert "final class ExampleClient" in data["results"][0]["snippet"]
-        assert {row["path"] for row in data["results"]} == {active, old, "repos/info.txt"}
+        assert {row["path"] for row in data["results"]} == {active, authored, "repos/info.txt"}
+        assert data["coverage"]["excluded_repository_path_roles"] == {"evidence_copy": 2}
+        assert {row["path"] for row in data["coverage"]["skipped_files"]} == {
+            "docs/evidence/run/.playwright-cli/", "docs/.runtime/",
+        }
 
 
 def test_ascii_token_boundaries_match_unicode_tokenization() -> None:

@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .graph_model import GraphNode, GraphSnapshot, matching_symbols
+from .graph_model import GraphNode, GraphSnapshot, file_id, matching_symbols
 from .git import normalize_repo_path
 from .io import source_lines
 from .language_profiles import is_semantic_source_language, language_for_path
@@ -393,8 +393,10 @@ def project_workflow_completeness(
     warnings: list[str] = []
     if skipped_sources:
         warnings.append("Some sources could not be fully analyzed; see completeness.skipped_sources")
-    if freshness_status != "current":
-        warnings.append("Graph inputs have changed; stale relationships are excluded")
+    if freshness_status == "stale":
+        warnings.append("Workflow excludes relationships affected by stale Graph inputs")
+    elif freshness_status != "current":
+        warnings.append("Workflow could not verify Graph freshness")
     if route and len({entry["path"] for entry in implementations}) > 1:
         warnings.append("Multiple implementation paths are shown; unresolved calls remain candidates")
     return status, warnings
@@ -441,6 +443,14 @@ def assemble_workflow_result(
     }
 
 
+def workflow_selector_problem(*, route: str, symbol: str, in_file: str) -> str:
+    if bool(route.strip()) == bool(symbol.strip()):
+        return "choose exactly one --route or --symbol"
+    if in_file and resolve_repo_selector_path(in_file).status == RepoSelectorStatus.INVALID:
+        return "--in-file must be a relative file in the selected repository"
+    return ""
+
+
 def query_graph_workflow(
     snapshot: GraphSnapshot,
     *,
@@ -451,8 +461,8 @@ def query_graph_workflow(
     freshness: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return source-anchored navigation without treating candidates as precise edges."""
-    if bool(route) == bool(symbol):
-        return {"status": "invalid", "problem": "choose exactly one --route or --symbol"}
+    if problem := workflow_selector_problem(route=route, symbol=symbol, in_file=in_file):
+        return {"status": "invalid", "problem": problem}
     freshness = freshness or {}
     stale = set(freshness.get("stale_paths") or [])
     symbols, nodes = _node_path_index(snapshot)
@@ -691,6 +701,8 @@ def query_graph_workflow(
                 return match
         return None
 
+    resolved_tests = {(edge.from_id, edge.to_id) for edge in snapshot.edges
+                      if edge.kind == "TESTS_FILE" and edge.assertion == "resolved"}
     for edge in snapshot.edges:
         if edge.kind not in {"CALLS", "IMPORTS_FILE", "TESTS_FILE"}:
             continue
@@ -701,12 +713,12 @@ def query_graph_workflow(
         if not from_path or not to_path or from_path in stale or to_path in stale:
             continue
         if edge.kind == "CALLS" and edge.to_id in chosen_symbol_ids:
-            if is_test_path(from_path):
+            if (file_id(target.id, from_path), file_id(target.id, to_path)) in resolved_tests:
                 tests.append(_entry(from_path, relation="resolved", evidence="CALLS"))
             else:
                 dependents.append(_entry(from_path, relation="resolved", evidence="CALLS"))
         if edge.kind == "IMPORTS_FILE" and to_path in selected_files and from_path not in selected_files:
-            if is_test_path(from_path):
+            if (edge.from_id, edge.to_id) in resolved_tests:
                 if route and from_path.endswith(".py"):
                     reference = test_reference(from_path)
                     if not reference:
@@ -727,7 +739,7 @@ def query_graph_workflow(
                 referenced["reference_kind"] = reference[0]
                 tests.append(referenced)
             else:
-                tests.append(_entry(from_path, relation="resolved", evidence="TESTS_FILE"))
+                tests.append(_entry(from_path, relation=edge.assertion, evidence="TESTS_FILE"))
     # Rust unit tests can live inside the implementation module itself.
     # Verify a real #[test] body references an AST-declared symbol from that
     # module; a similar test name in a different crate is not a test edge.
@@ -795,7 +807,7 @@ def query_graph_workflow(
             test_path = str(test_node.identity.get("path") or "") if test_node else ""
             owner_path = str(owner_node.identity.get("path") or "") if owner_node else ""
             if test_path and test_path not in stale and owner_path in dart_part_owners and is_test_path(test_path):
-                tests.append(_entry(test_path, relation="resolved", evidence="TESTS_FILE through exact Dart library/part chain"))
+                tests.append(_entry(test_path, relation=edge.assertion, evidence="TESTS_FILE through exact Dart library/part chain"))
 
     # Name-nearby test modules are navigation candidates, not resolved
     # TESTS_FILE relations (particularly when the snapshot is stale).

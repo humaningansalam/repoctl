@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from tools.repoctl.code_index import CodeIndexEntry
+from tools.repoctl import graph_dart_provider
 from tools.repoctl.graph import query_graph
 from tools.repoctl.graph_dart_provider import _dart_executable, _helper_executable, _helper_package, _rpc_invocations, build_dart_semantics
 from tools.repoctl.graph_semantic_model import (
@@ -30,14 +31,23 @@ from tests.repoctl.repository.test_repositories import init_repo
 from tests.repoctl.workspace.test_check import write_workspace
 
 
-def _require_dart_analyzer(root: Path) -> None:
+@pytest.fixture(scope="module")
+def dart_analyzer(tmp_path_factory):
     dart, _source = _dart_executable()
     if not dart:
         pytest.skip("Dart SDK is not installed")
+    root = tmp_path_factory.mktemp("dart-analyzer")
     package_config, error = _helper_package(root, dart)
     assert package_config is not None, f"Dart analyzer dependency preparation failed: {error}"
     helper, error = _helper_executable(package_config, dart)
     assert helper is not None, f"Dart analyzer helper compilation failed: {error}"
+    return root, package_config
+
+
+@pytest.fixture
+def reuse_dart_analyzer(dart_analyzer, monkeypatch):
+    _root, package_config = dart_analyzer
+    monkeypatch.setattr(graph_dart_provider, "_helper_package", lambda root, dart: (package_config, ""))
 
 
 def _write_dart_package(repo: Path, dependency_root: Path, source: str) -> None:
@@ -122,7 +132,9 @@ def _client_rpc(snapshot: dict) -> dict:
     return node["facts"]["rpc"]
 
 
-def test_dart_analyzer_emits_typed_rpc_facts_without_local_method_false_positives(tmp_path: Path) -> None:
+@pytest.fixture(scope="module")
+def typed_rpc_facts(tmp_path_factory, dart_analyzer):
+    tmp_path = tmp_path_factory.mktemp("dart-rpc-facts")
     repo = tmp_path / "repos"
     repo.mkdir()
     source = (
@@ -147,10 +159,13 @@ def test_dart_analyzer_emits_typed_rpc_facts_without_local_method_false_positive
         "}\n"
     )
     _write_dart_package(repo, tmp_path / "pub-cache/supabase", source)
-    _require_dart_analyzer(tmp_path)
+    analyzer_root, _config = dart_analyzer
+    result = build_dart_semantics(root=analyzer_root, target=_target(repo), entries=[_entry()])
+    return repo, source, result
 
-    result = build_dart_semantics(root=tmp_path, target=_target(repo), entries=[_entry()])
 
+def test_dart_analyzer_emits_typed_rpc_facts_without_local_method_false_positives(typed_rpc_facts) -> None:
+    _repo, source, result = typed_rpc_facts
     assert result.rpc_analyzed_paths == ("lib/client.dart",)
     assert result.rpc_failed_paths == ()
     assert len(result.rpc_invocations) == 10
@@ -193,8 +208,16 @@ def test_dart_analyzer_emits_typed_rpc_facts_without_local_method_false_positive
     assert known["empty_key"].param_names == ("",)
     assert known[""].syntactic_argument_count == 1
 
-    contradictory = known["complete"].to_dict()
-    contradictory["params"]["reason_code"] = RpcParamsReasonCode.NOT_MAP_LITERAL.value
+
+@pytest.mark.parametrize(("routine", "reason"), [
+    ("complete", RpcParamsReasonCode.NOT_MAP_LITERAL),
+    ("unknown", RpcParamsReasonCode.MAP_NOT_FULLY_STATIC),
+])
+def test_dart_rpc_rejects_conflicting_parameter_evidence(typed_rpc_facts, routine, reason) -> None:
+    repo, _source, result = typed_rpc_facts
+    fact = next(fact for fact in result.rpc_invocations if fact.routine == routine)
+    contradictory = fact.to_dict()
+    contradictory["params"]["reason_code"] = reason.value
     parsed, error = _rpc_invocations(
         [contradictory],
         repo_id="main",
@@ -205,29 +228,12 @@ def test_dart_analyzer_emits_typed_rpc_facts_without_local_method_false_positive
     assert error
 
     cached = _provider_result_to_dict(result)
-    cached["rpc_invocations"][0]["params"]["reason_code"] = RpcParamsReasonCode.NOT_MAP_LITERAL.value
-    assert _provider_result_from_dict(cached, expected_provider="dart_analyzer") is None
-
-    contradictory = known["unknown"].to_dict()
-    contradictory["params"]["reason_code"] = RpcParamsReasonCode.MAP_NOT_FULLY_STATIC.value
-    parsed, error = _rpc_invocations(
-        [contradictory],
-        repo_id="main",
-        repo=repo,
-        selected_paths={"lib/client.dart"},
-    )
-    assert parsed is None
-    assert error
-
-    cached = _provider_result_to_dict(result)
-    cached_unknown = next(
-        fact for fact in cached["rpc_invocations"] if fact["params"]["status"] == RpcParamsStatus.UNKNOWN.value
-    )
-    cached_unknown["params"]["reason_code"] = RpcParamsReasonCode.MAP_NOT_FULLY_STATIC.value
+    cached_fact = next(item for item in cached["rpc_invocations"] if item["fact_id"] == fact.fact_id)
+    cached_fact["params"]["reason_code"] = reason.value
     assert _provider_result_from_dict(cached, expected_provider="dart_analyzer") is None
 
 
-def test_dart_analyzer_keeps_resolved_unrelated_top_level_rpc_out_of_coverage(tmp_path: Path) -> None:
+def test_dart_analyzer_keeps_resolved_unrelated_top_level_rpc_out_of_coverage(tmp_path: Path, reuse_dart_analyzer) -> None:
     repo = tmp_path / "repos"
     repo.mkdir()
     source = (
@@ -240,8 +246,6 @@ def test_dart_analyzer_keeps_resolved_unrelated_top_level_rpc_out_of_coverage(tm
         "}\n"
     )
     _write_dart_package(repo, tmp_path / "pub-cache/supabase", source)
-    _require_dart_analyzer(tmp_path)
-
     result = build_dart_semantics(root=tmp_path, target=_target(repo), entries=[_entry()])
 
     assert result.rpc_analyzed_paths == ("lib/client.dart",)
@@ -250,7 +254,7 @@ def test_dart_analyzer_keeps_resolved_unrelated_top_level_rpc_out_of_coverage(tm
     assert result.rpc_invocations[0].routine == "linked"
 
 
-def test_dart_analyzer_records_direct_rpc_tearoff_invocation(tmp_path: Path) -> None:
+def test_dart_analyzer_records_direct_rpc_tearoff_invocation(tmp_path: Path, reuse_dart_analyzer) -> None:
     repo = tmp_path / "repos"
     repo.mkdir()
     source = (
@@ -261,8 +265,6 @@ def test_dart_analyzer_records_direct_rpc_tearoff_invocation(tmp_path: Path) -> 
         "}\n"
     )
     _write_dart_package(repo, tmp_path / "pub-cache/supabase", source)
-    _require_dart_analyzer(tmp_path)
-
     result = build_dart_semantics(root=tmp_path, target=_target(repo), entries=[_entry()])
 
     assert result.rpc_analyzed_paths == ("lib/client.dart",)
@@ -275,7 +277,7 @@ def test_dart_analyzer_records_direct_rpc_tearoff_invocation(tmp_path: Path) -> 
     assert source[fact.start_offset : fact.end_offset] == "(client.rpc)('linked', params: {'id': 1})"
 
 
-def test_dart_analyzer_marks_stored_rpc_tearoff_enumeration_incomplete(tmp_path: Path) -> None:
+def test_dart_analyzer_marks_stored_rpc_tearoff_enumeration_incomplete(tmp_path: Path, reuse_dart_analyzer) -> None:
     repo = tmp_path / "repos"
     repo.mkdir()
     source = (
@@ -287,8 +289,6 @@ def test_dart_analyzer_marks_stored_rpc_tearoff_enumeration_incomplete(tmp_path:
         "}\n"
     )
     _write_dart_package(repo, tmp_path / "pub-cache/supabase", source)
-    _require_dart_analyzer(tmp_path)
-
     result = build_dart_semantics(root=tmp_path, target=_target(repo), entries=[_entry()])
 
     assert result.rpc_analyzed_paths == ()
@@ -297,7 +297,7 @@ def test_dart_analyzer_marks_stored_rpc_tearoff_enumeration_incomplete(tmp_path:
     assert any(failure.code == "dart_rpc_enumeration_incomplete" for failure in result.failures)
 
 
-def test_dart_analyzer_marks_implicit_receiver_rpc_tearoff_enumeration_incomplete(tmp_path: Path) -> None:
+def test_dart_analyzer_marks_implicit_receiver_rpc_tearoff_enumeration_incomplete(tmp_path: Path, reuse_dart_analyzer) -> None:
     repo = tmp_path / "repos"
     repo.mkdir()
     source = (
@@ -312,8 +312,6 @@ def test_dart_analyzer_marks_implicit_receiver_rpc_tearoff_enumeration_incomplet
         "}\n"
     )
     _write_dart_package(repo, tmp_path / "pub-cache/supabase", source)
-    _require_dart_analyzer(tmp_path)
-
     result = build_dart_semantics(root=tmp_path, target=_target(repo), entries=[_entry()])
 
     assert result.rpc_analyzed_paths == ()
@@ -467,7 +465,7 @@ def test_dart_rpc_requires_matching_namespace_evidence_to_link(
         assert rpc_relations == []
 
 
-def test_graph_preserves_dart_rpc_uncertainty_without_claiming_links(tmp_path: Path) -> None:
+def test_graph_preserves_dart_rpc_uncertainty_without_claiming_links(tmp_path: Path, reuse_dart_analyzer) -> None:
     write_workspace(tmp_path)
     repo = tmp_path / "repos"
     init_repo(repo)
@@ -511,14 +509,12 @@ def test_graph_preserves_dart_rpc_uncertainty_without_claiming_links(tmp_path: P
         "CREATE FUNCTION private.cross_schema() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n",
         encoding="utf-8",
     )
-    active_migration = migrations / "20240201000000_active.sql"
-    active_migration.write_text(
+    (migrations / "20240201000000_active.sql").write_text(
         "DROP FUNCTION public.dropped();\n"
         "CREATE OR REPLACE FUNCTION public.linked(id bigint, note text DEFAULT '') "
         "RETURNS void LANGUAGE sql AS $$ SELECT 2; $$;\n",
         encoding="utf-8",
     )
-    _require_dart_analyzer(tmp_path)
     target = require_repo_target(tmp_path, repo_id="main")
 
     first, problems, first_meta = materialize_graph(tmp_path, target=target)
@@ -537,27 +533,28 @@ def test_graph_preserves_dart_rpc_uncertainty_without_claiming_links(tmp_path: P
         facts_by_id[item["fact_id"]]["routine"].get("value", "<dynamic>"): item
         for item in rpc["resolutions"]
     }
-    assert resolution_by_routine["linked"]["outcome"] == "incomplete"
-    assert resolution_by_routine["linked"]["reason_code"] == "schema_not_observed"
-    assert len(resolution_by_routine["linked"]["candidates"]) == 1
-    assert resolution_by_routine["another"]["reason_code"] == "schema_not_observed"
-    assert len(resolution_by_routine["another"]["candidates"]) == 1
-    assert resolution_by_routine["missing"]["outcome"] == "unresolved"
-    assert resolution_by_routine["ambiguous"]["outcome"] == "incomplete"
-    assert resolution_by_routine["ambiguous"]["reason_code"] == "schema_not_observed"
-    assert len(resolution_by_routine["ambiguous"]["candidates"]) == 2
-    assert resolution_by_routine["<dynamic>"]["outcome"] == "incomplete"
-    assert resolution_by_routine["partial"]["outcome"] == "incomplete"
-    assert resolution_by_routine["empty_key"]["outcome"] == "unresolved"
-    assert resolution_by_routine["empty_key"]["reason_code"] == "parameter_contract_mismatch"
-    assert resolution_by_routine["dropped"]["outcome"] == "unresolved"
-    assert resolution_by_routine["invalid_extra"]["outcome"] == "incomplete"
-    assert resolution_by_routine["invalid_extra"]["reason_code"] == "unexpected_argument"
-    assert resolution_by_routine["invalid_named"]["outcome"] == "incomplete"
-    assert resolution_by_routine["private.foo"]["outcome"] == "unresolved"
-    assert resolution_by_routine["cross_schema"]["outcome"] == "incomplete"
-    assert resolution_by_routine["cross_schema"]["reason_code"] == "schema_not_observed"
-    assert len(resolution_by_routine["cross_schema"]["candidates"]) == 2
+    expected = {
+        "linked": ("incomplete", "schema_not_observed", 1),
+        "another": ("incomplete", "schema_not_observed", 1),
+        "missing": ("unresolved", None, None),
+        "ambiguous": ("incomplete", "schema_not_observed", 2),
+        "<dynamic>": ("incomplete", None, None),
+        "partial": ("incomplete", None, None),
+        "empty_key": ("unresolved", "parameter_contract_mismatch", None),
+        "dropped": ("unresolved", None, None),
+        "invalid_extra": ("incomplete", "unexpected_argument", None),
+        "invalid_named": ("incomplete", None, None),
+        "private.foo": ("unresolved", None, None),
+        "cross_schema": ("incomplete", "schema_not_observed", 2),
+    }
+    assert set(resolution_by_routine) == set(expected)
+    for routine, (outcome, reason, candidates) in expected.items():
+        observed = resolution_by_routine[routine]
+        assert observed["outcome"] == outcome, routine
+        if reason:
+            assert observed["reason_code"] == reason, routine
+        if candidates is not None:
+            assert len(observed["candidates"]) == candidates, routine
 
     rpc_edges = [
         edge
@@ -574,7 +571,7 @@ def test_graph_preserves_dart_rpc_uncertainty_without_claiming_links(tmp_path: P
     assert node["facts"]["rpc"]["resolutions"] == rpc["resolutions"]
 
 
-def test_graph_distinguishes_rpc_calls_on_the_same_source_line(tmp_path: Path) -> None:
+def test_graph_distinguishes_rpc_calls_on_the_same_source_line(tmp_path: Path, reuse_dart_analyzer) -> None:
     write_workspace(tmp_path)
     repo = tmp_path / "repos"
     init_repo(repo)
@@ -591,7 +588,6 @@ def test_graph_distinguishes_rpc_calls_on_the_same_source_line(tmp_path: Path) -
         "CREATE FUNCTION public.beta() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n",
         encoding="utf-8",
     )
-    _require_dart_analyzer(tmp_path)
 
     snapshot, problems, _meta = materialize_graph(tmp_path, target=require_repo_target(tmp_path, repo_id="main"))
 

@@ -132,6 +132,124 @@ def test_handoff_reads_the_authored_next_step(tmp_path: Path) -> None:
     assert validate_tasks(load_tasks(tmp_path)) == []
 
 
+def test_handoff_replaces_only_its_section_and_preserves_task_bytes(tmp_path: Path, capsys) -> None:
+    from tests.repoctl.workspace.test_check import run_json
+
+    header = b"---\r\nid: plan\r\nstatus: blocked\r\nblocked_reason: review\r\n---\r\n"
+    before = b"## Notes\r\nKeep this.\r\n\r\n"
+    after = b"## Decisions\r\nKeep this too.  \r\n"
+    path = tmp_path / "docs/tasks/my plan.md"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(header + before + b"## Handoff\r\nOld next step.\r\n\r\n" + after)
+    path.chmod(0o600)
+    note = tmp_path / "next.md"
+    note.write_text("Review **the receipt**.\n\n```markdown\n## Example\n```\n")
+    code, updated = run_json(tmp_path, capsys, "task", "handoff", "plan", "--body-file", "next.md")
+    assert code == 0 and updated["data"]["status"] == "blocked"
+    edited = path.read_bytes()
+    assert edited.startswith(header + before) and edited.endswith(after)
+    assert b"Old" not in edited and b"\n" not in edited.replace(b"\r\n", b"")
+    assert path.stat().st_mode & 0o777 == 0o600
+    code, selected = run_json(tmp_path, capsys, "task", "resume", "plan")
+    assert code == 0 and selected["data"]["handoff"] == note.read_text().strip("\n").replace("\n", "\r\n")
+    assert selected["data"]["blocked_reason"] == "review"
+    for unsafe in ("## Decisions\nChanged.\n```", "```\nUnclosed fence"):
+        code, rejected = run_json(tmp_path, capsys, "task", "handoff", "plan", "--body", unsafe)
+        assert code == 2 and rejected["problems"][0]["code"] == "invalid_handoff"
+        assert path.read_bytes() == edited
+
+    path.write_bytes(header.rstrip(b"\r\n"))
+    assert run_json(tmp_path, capsys, "task", "handoff", "plan", "--body", "New next step")[0] == 0
+    assert b"---\r\n## Handoff\r\n\r\nNew next step\r\n" in path.read_bytes()
+
+
+def test_resume_reuses_history_and_observes_manual_and_lifecycle_changes(tmp_path: Path, capsys, monkeypatch) -> None:
+    import hashlib
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.repoctl.workspace.test_check import run_json
+    from tools.repoctl import task_index
+
+    active = tmp_path / "docs/tasks"
+    archive = tmp_path / "docs/archive/tasks"
+    active.mkdir(parents=True)
+    archive.mkdir(parents=True)
+
+    def write(path, task_id, *, scope="billing", status="done", body=""):
+        path.write_text(f"---\nid: {task_id}\ntitle: Archive {task_id}\nrepo_id: {scope}\nstatus: {status}\n---\n{body}")
+        return path
+
+    current = write(active / "Current request.md", "current", status="doing", body="## Handoff\nFollow the receipt watermark.")
+    current.write_text(current.read_text().replace("Archive current", "Receipt reconciliation"))
+    prior = write(active / "Team decision.md", "older", body="## Decisions\nKeep the receipt.\n## Result\nPast outcome.")
+    write(archive / "Foreign product.md", "foreign", scope="payments", body="## Decisions\nReceipt from another product.")
+    write(archive / "Canceled.md", "cancel", status="canceled", body="## Result\nOld receipt.")
+    pending = write(active / "Finish this.md", "pending", status="todo")
+    for number in range(3000):
+        write(archive / f"Handwritten record {number}.md", f"history-{number}")
+
+    def resume():
+        code, payload = run_json(tmp_path, capsys, "task", "resume", "current")
+        assert code == 0
+        assert payload["data"]["knowledge"]["records"] == []
+        return payload["data"]["related_tasks"]["records"]
+
+    found = resume()
+    assert [(task["id"], task["decisions"], task["result"]) for task in found] == [("older", "Keep the receipt.", "Past outcome.")]
+    cache = tmp_path / task_index.INDEX_PATH
+    assert cache.is_file()
+    original_load = task_index.load_task
+    parsed = []
+
+    def observe(path, *args, **kwargs):
+        parsed.append(path)
+        return original_load(path, *args, **kwargs)
+
+    monkeypatch.setattr(task_index, "load_task", observe)
+    assert resume() == found and parsed == []
+    stamp = prior.stat()
+    prior.write_text(prior.read_text().replace("Past outcome.", "Newer result."))
+    os.utime(prior, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert resume()[0]["result"] == "Newer result." and parsed == [prior]
+
+    moved = prior.rename(archive / "Decision (moved).md")
+    assert resume()[0]["path"] == "docs/archive/tasks/Decision (moved).md"
+    moved.unlink()
+    assert resume() == []
+    parsed.clear()
+    assert run_json(tmp_path, capsys, "task", "finish", "pending", "--summary", "Receipt is saved")[0] == 0
+    cached = task_index._read_cache(cache)
+    assert cached[pending.relative_to(tmp_path).as_posix()]["summary"]["task"]["status"] == "done"
+    assert parsed == [pending]
+    assert resume()[0]["result"] == "Receipt is saved"
+    assert parsed == [pending]
+
+    corrupt = '{"docs/tasks/Finish this.md":[]}'
+    malformed = hashlib.sha256(corrupt.encode()).hexdigest() + "\n" + corrupt
+    cache.write_text(malformed)
+    memory = task_index.load_task_index(tmp_path, persist=False)
+    assert cache.read_text() == malformed
+    assert pending in memory.identities
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        one, two = workers.map(task_index.load_task_index, (tmp_path, tmp_path))
+    assert one == two and len(one.tasks) == 3004
+    if hasattr(os, "mkfifo"):
+        cache.unlink()
+        os.mkfifo(cache)
+    assert resume()[0]["path"] == pending.relative_to(tmp_path).as_posix()
+    assert cache.is_file()
+
+    def state_unavailable(*args):
+        raise OSError("Task index write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_index, "atomic_write", state_unavailable)
+        assert run_json(tmp_path, capsys, "task", "handoff", "current", "--body", "Review the receipt")[0] == 0
+    assert task_handoff_body(resolve_task(tmp_path, "current")) == "Review the receipt"
+    assert current.is_file()
+
+
 def test_parent_and_children_have_independent_status(tmp_path: Path) -> None:
     parent, parent_path = task_fixture(tmp_path, "Parent", repo_id="main")
     child, child_path = task_fixture(tmp_path, "Child", parent=parent, repo_id="main")

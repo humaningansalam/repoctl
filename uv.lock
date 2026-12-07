@@ -86,8 +86,8 @@ wheels = [
 
 [[package]]
 name = "repoctl"
-version = "2.0.12"
-source = { virtual = "." }
+version = "2.1.0"
+source = { editable = "." }
 dependencies = [
     { name = "markdown-it-py" },
 ]

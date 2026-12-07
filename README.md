@@ -4,6 +4,8 @@ repoctl manages Markdown Tasks, searches project source and stores authored Know
 
 ## Run from Git
 
+Install the 2.1 wheel with `pip install ./repoctl-2.1.0-py3-none-any.whl` to use the `repoctl` executable. The installed command and the Git launcher provide the same operations. Dart analysis requires the SDK and the locked analyzer packages described below.
+
 Use Python 3.11 or newer. For Tasks, Board, Knowledge and text search, install the core runtime in this checkout:
 
 ```sh
@@ -31,7 +33,7 @@ Call this checkout's executable directly from the project workspace. For a works
 
 The Task examples below use this sibling layout and run from the workspace root. Adjust the relative path for another layout. Updating the repoctl checkout updates the shared runtime.
 
-Without an explicit selection, commands walk upward from the current directory to the nearest `docs/tasks/`, `docs/repoctl.json` or Git boundary. When running from a nested product checkout, select the owning workspace with `--workspace-root` or `REPOCTL_WORKSPACE_ROOT`; its path is relative to the current directory.
+Inside a registered product checkout or a workspace's direct `repos/` checkout, commands discover its owning workspace and can select the current product. From a multi-product workspace root, pass `--repo-id` for product navigation. `--workspace-root` or `REPOCTL_WORKSPACE_ROOT` explicitly selects a workspace.
 
 ## Task documents
 
@@ -40,6 +42,7 @@ Each Task is an editable Markdown file under `docs/tasks/`. Frontmatter contains
 ```sh
 ../repoctl/scripts/repoctl --workspace-root . task create "Change title" --start --json
 ../repoctl/scripts/repoctl --workspace-root . task show T-... --json
+../repoctl/scripts/repoctl --workspace-root . task handoff T-... --body "Compare the result with src/reader.py" --json
 ../repoctl/scripts/repoctl --workspace-root . task finish T-... --json
 ```
 
@@ -63,11 +66,11 @@ Use `--repo-id <ID>` to select a repository for source operations:
 - `graph query` follows indexed file, symbol and dependency relationships.
 - `graph workflow` finds the implementation of a route or symbol.
 
-Graph state lives under `.repoctl-state/`. Query results describe the sources and analysis coverage. See the [Graph contract](docs/contracts/repoctl-graph-contract.md) for selectors and result fields.
+Graph state lives under `.repoctl-state/`. Query and workflow read the saved snapshot and report freshness and provider coverage. Run the returned build command to refresh or recover the snapshot. See the [Graph contract](docs/contracts/repoctl-graph-contract.md) for selectors and result fields.
 
 ## Knowledge
 
-Finish a Task with `task finish <ID> --summary "..."` to make its verified outcome available to later work. An authored `## Result` or `## 결과` also supplies the outcome when you finish. Decisions recorded during work under `## Decisions`, `## 결정` or `## Knowledge` are searchable from the Task itself. `task create --start`, `task start` and `task resume` show up to five active notes for the Task's product and the workspace, ranked by overlap with the title and Handoff, then by recency. For a Task with no product ID, a single detected product is included when available.
+`task finish <ID> --summary "..."` records the outcome under `## Result` in the same Task. On resume, `related_tasks` lists relevant completed work in the same scope. The separate `knowledge` collection contains active notes. To publish a nonempty `## Knowledge` section with its Task provenance, run `knowledge add --from-task <ID>`. Use `--section Decisions` or `--section Result` to choose another authored section, and `--source <PATH>` to cite supporting evidence.
 
 For work without a Task, save a decision and its supporting source path in a Markdown file under `docs/knowledge/`. It becomes searchable directly. An optional `repo_id` in its YAML frontmatter scopes a note to a product.
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+from collections import Counter
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 from .git import repo_changed_entries, repo_git_state
 from .io import Problem
 from .language_profiles import default_indexing_excludes
+from .path_roles import generated_path_role
 from .repositories import RepoTarget, default_repo_target
 
 
@@ -67,15 +69,11 @@ def file_inventory(
                 ],
                 data,
             )
-        changes = {
-            path: (kind, old_path) for kind, path, old_path in entries
-            if kind != "untracked" or not path.startswith("bin/")
-        }
-        paths = sorted(changes)
+        changes = {path: (kind, old_path) for kind, path, old_path in entries}
+        paths = {path: kind != "untracked" for path, (kind, _) in changes.items()}
     else:
         result = subprocess.run(
-            # Git excludes apply to untracked output while retaining versioned launchers.
-            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--exclude=/bin/", "-z"],
+            ["git", "ls-files", "-t", "--cached", "--others", "--exclude-standard", "-z"],
             cwd=selected.root_path,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -94,11 +92,20 @@ def file_inventory(
                 ],
                 data,
             )
-        paths = sorted({os.fsdecode(raw) for raw in result.stdout.split(b"\0") if raw})
+        # The -t tag distinguishes untracked output from files in the index.
+        paths = {os.fsdecode(raw[2:]): raw[:2] != b"? " for raw in result.stdout.split(b"\0") if raw}
     excludes = default_indexing_excludes()
+    excluded_roles: Counter[str] = Counter()
     files: list[InventoryFile] = []
-    for path in paths:
-        if any(fnmatch(path, pattern) for pattern in excludes):
+    repository_root = selected.root_path.resolve()
+    for path, tracked in sorted(paths.items()):
+        role = generated_path_role(path, tracked=tracked)
+        if not role and any(
+            fnmatch(path, pattern) for pattern in excludes if not tracked or "/**" not in pattern
+        ):
+            role = "indexing_exclude"
+        if role:
+            excluded_roles[role] += 1
             continue
         source = selected.root_path / path
         if not changed:
@@ -112,7 +119,7 @@ def file_inventory(
                 if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
                     continue
         try:
-            source.resolve().relative_to(selected.root_path.resolve())
+            source.resolve().relative_to(repository_root)
             outside = False
         except (OSError, ValueError, RuntimeError):
             outside = True
@@ -132,5 +139,6 @@ def file_inventory(
         "total": len(files),
         "included": sum(file.classification == "included" for file in files),
         "excluded": sum(file.classification == "excluded" for file in files),
+        "excluded_path_roles": dict(excluded_roles),
     }
     return files, [], data

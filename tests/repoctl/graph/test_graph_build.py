@@ -16,7 +16,7 @@ from tools.repoctl.graph_store import (
 )
 from tools.repoctl.repositories import RepoTarget, require_repo_target
 from tools.repoctl.io import Problem
-from tests.repoctl.workspace.test_check import write_workspace
+from tests.repoctl.workspace.test_check import run_json, write_workspace
 from tests.repoctl.repository.test_repositories import commit_all, init_repo, write_settings
 
 
@@ -330,6 +330,38 @@ def test_graph_freshness_reports_current_knowledge_read_problems(tmp_path: Path,
     reused, problems, meta = materialize_graph(tmp_path, target=target)
     assert reused is not None and not problems
     assert meta["materialization"]["status"] == "reused"
+
+
+def test_graph_tracks_markdown_knowledge_and_observes_its_citations(tmp_path: Path, capsys) -> None:
+    write_workspace(tmp_path)
+    init_repo(tmp_path / "repos")
+    (tmp_path / "repos/app.py").write_text("def run(): return 1\n", encoding="utf-8")
+    evidence = tmp_path / "docs/evidence.txt"
+    evidence.write_text("Observed output\n", encoding="utf-8")
+    refs = [{"path": "docs/evidence.txt", "content_sha256": _sha256_text("Observed output\n")}]
+    note = tmp_path / "docs/knowledge/run.md"
+    note.parent.mkdir(exist_ok=True)
+    contents = ("---\nid: K-run\nrepo_id: main\napplies_to: [app.py]\nsource_refs: "
+                + json.dumps(refs) + "\n---\n# Run\n\nVerify the output.\n")
+    note.write_text(contents, encoding="utf-8")
+    _materialize(tmp_path)
+
+    evidence.write_text("Changed observation\n", encoding="utf-8")
+    code, observed = run_json(tmp_path, capsys, "graph", "query", "--file", "app.py")
+    assert code == 0 and observed["data"]["freshness"]["status"] == "current"
+    record = next(node["facts"]["record"] for node in observed["data"]["result"]["nodes"] if node["kind"] == "knowledge")
+    assert record["record_path"] == "docs/knowledge/run.md"
+    assert record["content_sha256"] == _sha256_text(contents)
+    assert [source["status"] for source in record["source_statuses"]] == ["changed"]
+    assert any(warning["code"] == "knowledge_source_changed" for warning in observed["warnings"])
+
+    moved = note.with_name("run-observations.md")
+    note.rename(moved)
+    moved.write_text(contents + "Use the result in the report.\n", encoding="utf-8")
+    code, stale = run_json(tmp_path, capsys, "graph", "query", "--file", "app.py")
+    assert code == 0 and stale["data"]["freshness"]["status"] == "stale"
+    assert stale["data"]["freshness"]["changed_root_paths"] == ["docs/knowledge/run-observations.md", "docs/knowledge/run.md"]
+    assert stale["data"]["snapshot_digest"] == observed["data"]["snapshot_digest"]
 
 
 def test_build_resolves_imports_only_for_changed_inputs(tmp_path: Path, monkeypatch) -> None:
@@ -764,6 +796,43 @@ def test_graph_build_observes_a_changed_compiler_selection(tmp_path: Path, monke
     monkeypatch.setenv("REPOCTL_TYPESCRIPT_LIB", str(working))
     call("graph", "build")
     assert call("graph", "query", "--symbol", "helper")["result"]["query_status"] == "found"
+
+
+def test_graph_detects_dart_sdk_replacement_behind_the_same_launcher(tmp_path: Path, monkeypatch, capsys) -> None:
+    from tools.repoctl import graph_dart_provider
+    from tools.repoctl.graph_semantic_model import SemanticProviderResult
+
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    (repo / "app.dart").write_text("void run() {}\n")
+    launcher = tmp_path / "flutter/bin/dart"
+    sdk = launcher.parent / "cache/dart-sdk"
+    native = sdk / "bin/dart"
+    native.parent.mkdir(parents=True)
+    native.write_text("compiler version one")
+    core = sdk / "lib/core/core.dart"
+    core.parent.mkdir(parents=True)
+    core.write_text("library dart.core;\n")
+    launcher.write_text("stable wrapper")
+    monkeypatch.setattr(graph_dart_provider, "_dart_executable", lambda: (str(launcher), "path"))
+    analyzed = []
+
+    def analyze(**kwargs):
+        analyzed.append(kwargs["analysis_paths"])
+        return SemanticProviderResult(provider="dart_analyzer", languages=("dart",))
+
+    monkeypatch.setattr(graph_dart_provider, "build_dart_semantics", analyze)
+    _materialize(tmp_path)
+    native.write_text("compiler version two")
+    code, observed = run_json(tmp_path, capsys, "graph", "query", "--file", "app.dart")
+    assert code == 0
+    freshness = observed["data"]["freshness"]
+    assert freshness["status"] == "stale"
+    assert freshness["changed_paths"] == []
+    assert freshness["changed_provider_tools"] == ["dart_analyzer"]
+    assert freshness["provider_stale_paths"] == {"dart_analyzer": ["app.dart"]}
+    assert analyzed == [{"app.dart"}]
 
 
 def test_graph_refreshes_tracked_files_when_git_diff_is_empty(tmp_path: Path, capsys) -> None:
