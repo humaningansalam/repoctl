@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .code_index import CodeIndexEntry
+from .graph_model import digest_data
 from .graph_semantic_model import (
     ProviderFailure,
     ProviderOutputError,
@@ -24,6 +25,7 @@ from .graph_semantic_model import (
     parse_provider_coverage,
     parse_provider_semantics,
 )
+from .graph_semantic_provider import provider_file_identity
 from .io import atomic_write
 from .repositories import RepoTarget
 
@@ -50,6 +52,16 @@ def _dart_sdk_path(dart: str) -> str:
         return str(flutter_sdk)
     sdk = executable.parent.parent
     return str(sdk) if (sdk / "lib/core/core.dart").is_file() else ""
+
+
+def dart_sdk_inputs(dart: str) -> dict[str, object]:
+    sdk = _dart_sdk_path(dart) if dart else ""
+    return {
+        "executable": provider_file_identity(Path(dart) if dart else None),
+        # The Flutter wrapper can be unchanged while its selected Dart SDK is replaced.
+        "sdk_executable": provider_file_identity(Path(sdk) / "bin/dart" if sdk else None),
+        "sdk_version": provider_file_identity(Path(sdk) / "version" if sdk else None),
+    }
 
 
 def _helper_package(root: Path, dart: str) -> tuple[Path | None, str]:
@@ -92,7 +104,10 @@ def _helper_executable(package_config: Path, dart: str) -> tuple[Path | None, st
         dependencies = (package_root / "pubspec.yaml").read_bytes() + (package_root / "pubspec.lock").read_bytes()
     except OSError as exc:
         return None, str(exc)
-    digest = hashlib.sha256(dependencies + source_bytes).hexdigest()
+    digest = digest_data({
+        "helper_sha256": hashlib.sha256(dependencies + source_bytes).hexdigest(),
+        "sdk": dart_sdk_inputs(dart),
+    })
     executable = package_root / "dart_semantics"
     digest_path = package_root / "dart_semantics.sha256"
     try:

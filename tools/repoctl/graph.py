@@ -13,15 +13,18 @@ from .component_projection import (
     is_current_file_node,
 )
 from .graph_import_resolver import IMPORT_RESOLVER_LANGUAGES, ImportResolution, resolve_code_imports
-from .graph_model import GRAPH_QUERY_SELECTOR_SCHEMAS, GraphEdge, GraphNode, GraphQuerySelectorKind, GraphSnapshot, ProviderCoverage, anchor_id, canonical_graph_query_selector, digest_data, document_id, file_id, import_ref_id, knowledge_id, repository_id, symbol_id
+from .graph_model import GRAPH_QUERY_SELECTOR_SCHEMAS, GraphEdge, GraphNode, GraphQuerySelectorKind, GraphSnapshot, ProviderCoverage, anchor_id, canonical_graph_query_selector, digest_data, document_id, file_id, import_ref_id, knowledge_id, matching_symbols, repository_id, symbol_id
 from .graph_semantic_model import SemanticProviderResult
 from .graph_semantic_provider import build_semantic_providers
 from .graph_structured_relations import RpcResolutionOutcome, STRUCTURED_EDGE_KIND, StructuredRelationResult, build_structured_file_relations
 from .language_profiles import is_semantic_source_language, language_for_path
 from .knowledge_records import knowledge_records_for_graph
 from .io import Problem
-from .path_roles import is_test_path
+from .path_roles import TEST_DIRECTORIES, is_test_path
 from .repositories import RepoSelectorResolution, RepoSelectorStatus, RepoTarget, resolve_repo_selector_path
+
+
+GRAPH_RELATION_INPUT_VERSION = 1
 
 
 def _has_errors(problems: list[Problem]) -> bool:
@@ -222,9 +225,22 @@ class _GraphAssembly:
             )
         }
         self.edges: dict[tuple[str, str, str, str, str], GraphEdge] = {}
+        self.test_roles: dict[str, str] = {}
 
     def add_edge(self, edge: GraphEdge) -> None:
         self.edges[(edge.kind, edge.from_id, edge.to_id, edge.assertion, edge.source)] = edge
+
+    def add_test_relation(self, source: str, target: str, provider: str, **facts: Any) -> None:
+        role = self.test_roles.get(source)
+        if source == target or not role or self.test_roles.get(target) in {"test_directory", "test_named_callable"}:
+            return
+        assertion = "candidate" if role == "filename_pattern" else "resolved"
+        if assertion == "candidate":
+            facts["confidence"] = "low"
+        self.add_edge(GraphEdge(
+            "TESTS_FILE", file_id(self.repo_id, source), file_id(self.repo_id, target),
+            assertion, provider, {**facts, "test_role_evidence": role},
+        ))
 
     def add_imports(
         self, entry: CodeIndexEntry, *, provider: str,
@@ -279,17 +295,20 @@ def _add_file_nodes(
             assembly.add_imports(entry, provider="code_index")
 
 
-def _add_knowledge_nodes(
-    root: Path, *, target: RepoTarget, entries: list[CodeIndexEntry],
-    assembly: _GraphAssembly, problems: list[Problem],
-) -> tuple[list[dict[str, Any]], list[Problem]]:
-    knowledge_records, knowledge_problems = knowledge_records_for_graph(root, repo_id=assembly.repo_id)
-    problems.extend(
+def read_graph_knowledge(root: Path, *, repo_id: str) -> tuple[list[dict[str, Any]], list[Problem]]:
+    records, problems = knowledge_records_for_graph(root, repo_id=repo_id)
+    return records, [
         Problem("warning", "graph_knowledge_unavailable", problem.message, problem.path, problem.code)
-        for problem in knowledge_problems
-    )
+        for problem in problems
+    ]
+
+
+def _add_knowledge_nodes(
+    records: list[dict[str, Any]], *, target: RepoTarget, entries: list[CodeIndexEntry],
+    assembly: _GraphAssembly, problems: list[Problem],
+) -> None:
     current_paths = {entry.path for entry in entries}
-    for record in knowledge_records:
+    for record in records:
         record_id = str(record.get("id") or "")
         if not record_id:
             continue
@@ -348,15 +367,15 @@ def _add_knowledge_nodes(
                     {"content_sha256": ref.get("content_sha256")},
                 )
             )
-    return knowledge_records, knowledge_problems
 
 
 def _analyze_semantic_sources(
     root: Path, *, target: RepoTarget, entries: list[CodeIndexEntry],
     cached_semantic_results: list[SemanticProviderResult] | None, assembly: _GraphAssembly,
+    initial_imports: tuple[list[ImportResolution], dict[str, object]] | None,
 ) -> tuple[list[CodeIndexEntry], list[ImportResolution], dict[str, Any], list[SemanticProviderResult]]:
     provider_entries = semantic_provider_entries(entries)
-    provider_import_resolutions, _provider_import_meta = resolve_code_imports(provider_entries, repo=target.root_path)
+    provider_import_resolutions, import_meta = initial_imports or resolve_code_imports(provider_entries, repo=target.root_path)
     semantic_results = build_semantic_providers(
         root,
         target=target,
@@ -364,6 +383,8 @@ def _analyze_semantic_sources(
         import_resolutions=provider_import_resolutions,
         cached_results=cached_semantic_results,
     )
+    if not any(entry.language in {"javascript", "typescript"} and entry.classification != "excluded" for entry in entries):
+        return entries, provider_import_resolutions, import_meta, semantic_results
     typescript = next((result for result in semantic_results if result.provider == "typescript_compiler"), SemanticProviderResult(provider="typescript_compiler", languages=("javascript", "typescript")))
     import_locations: dict[str, dict[str, list[dict[str, object]]]] = {}
     for declaration in typescript.imports:
@@ -457,6 +478,25 @@ def _add_structured_relations(
     return structured_result
 
 
+def _test_roles(entries: list[CodeIndexEntry], results: list[SemanticProviderResult]) -> dict[str, str]:
+    named_test_paths = {
+        symbol.path for result in results for symbol in result.symbols
+        if symbol.kind in {"function", "method"} and (
+            symbol.name.startswith("test_")
+            or (symbol.name.startswith("Test") and symbol.name[4:5].isupper())
+        )
+    }
+    roles = {}
+    for entry in entries:
+        if entry.classification == "excluded" or not is_test_path(entry.path):
+            continue
+        if TEST_DIRECTORIES.intersection(Path(entry.path.casefold()).parts[:-1]):
+            roles[entry.path] = "test_directory"
+        else:
+            roles[entry.path] = "test_named_callable" if entry.path in named_test_paths else "filename_pattern"
+    return roles
+
+
 def _add_symbol_and_call_nodes(
     *, import_resolutions: list[ImportResolution], semantic_results: list[SemanticProviderResult],
     assembly: _GraphAssembly,
@@ -469,12 +509,7 @@ def _add_symbol_and_call_nodes(
         (call for result in semantic_results for call in result.calls),
         key=lambda item: (item.provider, item.caller_provider_symbol_id, item.callee_provider_symbol_id, item.anchor.start_line, item.anchor.start_col),
     )
-    direct_test_import_pairs = {
-        (resolution.importer_path, resolution.target_path)
-        for resolution in import_resolutions
-        if is_test_path(resolution.importer_path)
-        and not is_test_path(resolution.target_path)
-    }
+    direct_import_pairs = {(resolution.importer_path, resolution.target_path) for resolution in import_resolutions}
     precise_symbol_node_ids: dict[tuple[str, str], str] = {}
     precise_symbol_paths: dict[tuple[str, str], str] = {}
     for precise_symbol in precise_symbols:
@@ -542,24 +577,11 @@ def _add_symbol_and_call_nodes(
             caller_path
             and callee_path
             and caller_path != callee_path
-            and is_test_path(caller_path)
-            and not is_test_path(callee_path)
-            and (caller_path, callee_path) not in direct_test_import_pairs
+            and (caller_path, callee_path) not in direct_import_pairs
         ):
-            assembly.add_edge(
-                GraphEdge(
-                    "TESTS_FILE",
-                    file_id(assembly.repo_id, caller_path),
-                    file_id(assembly.repo_id, callee_path),
-                    "resolved",
-                    precise_call.provider,
-                    {
-                        "evidence_type": "direct_test_call",
-                        "confidence": "medium",
-                        "call_confidence": "high",
-                        "test_role_evidence": "path_role",
-                    },
-                )
+            assembly.add_test_relation(
+                caller_path, callee_path, precise_call.provider,
+                evidence_type="direct_test_call", confidence="medium", call_confidence="high",
             )
 
 
@@ -607,23 +629,11 @@ def _add_import_resolution_edges(
                 },
             )
         )
-        if is_test_path(resolution.importer_path) and not is_test_path(resolution.target_path):
-            assembly.add_edge(
-                GraphEdge(
-                    "TESTS_FILE",
-                    importer_node_id,
-                    target_node_id,
-                    "resolved",
-                    resolution.provider,
-                    {
-                        "evidence_type": "direct_test_import",
-                        "match_kind": resolution.match_kind,
-                        "confidence": "medium",
-                        "import_confidence": "high",
-                        "test_role_evidence": "path_role",
-                    },
-                )
-            )
+        assembly.add_test_relation(
+            resolution.importer_path, resolution.target_path, resolution.provider,
+            evidence_type="direct_test_import", match_kind=resolution.match_kind,
+            confidence="medium", import_confidence="high",
+        )
 
 
 def _add_tree_sitter_relation_edges(
@@ -652,11 +662,10 @@ def _add_tree_sitter_relation_edges(
                 "IMPORTS_FILE", from_node, to_node, "resolved", result.provider,
                 {"match_kind": match_kind, "anchor": relation.get("anchor", {})},
             ))
-            if is_test_path(from_path) and not is_test_path(to_path):
-                assembly.add_edge(GraphEdge(
-                    "TESTS_FILE", from_node, to_node, "resolved", result.provider,
-                    {"evidence_type": "exact_structural_import_by_test", "match_kind": match_kind, "confidence": "high"},
-                ))
+            assembly.add_test_relation(
+                from_path, to_path, result.provider,
+                evidence_type="exact_structural_import_by_test", match_kind=match_kind, confidence="high",
+            )
 
 
 def build_graph(
@@ -664,7 +673,9 @@ def build_graph(
     *,
     target: RepoTarget,
     code_index_result: tuple[list[CodeIndexEntry], list[Problem], dict[str, Any]] | None = None,
+    knowledge_result: tuple[list[dict[str, Any]], list[Problem]] | None = None,
     cached_semantic_results: list[SemanticProviderResult] | None = None,
+    initial_imports: tuple[list[ImportResolution], dict[str, object]] | None = None,
     component_manifest_registry: ComponentManifestRegistry = DEFAULT_COMPONENT_MANIFEST_REGISTRY,
 ) -> tuple[GraphSnapshot | None, list[Problem], dict[str, Any]]:
     entries, index_problems, index_meta = code_index_result or build_code_index(root, changed=False, limit=-1, target=target)
@@ -692,13 +703,16 @@ def build_graph(
         entries, target=target, component_manifest_registry=component_manifest_registry,
         assembly=assembly,
     )
-    knowledge_records, knowledge_problems = _add_knowledge_nodes(
-        root, target=target, entries=entries, assembly=assembly, problems=problems,
+    knowledge_records, knowledge_problems = knowledge_result or read_graph_knowledge(root, repo_id=target.id)
+    problems.extend(knowledge_problems)
+    _add_knowledge_nodes(
+        knowledge_records, target=target, entries=entries, assembly=assembly, problems=problems,
     )
     entries, import_resolutions, import_meta, semantic_results = _analyze_semantic_sources(
         root, target=target, entries=entries,
-        cached_semantic_results=cached_semantic_results, assembly=assembly,
+        cached_semantic_results=cached_semantic_results, assembly=assembly, initial_imports=initial_imports,
     )
+    assembly.test_roles = _test_roles(entries, semantic_results)
     structured_result = _add_structured_relations(
         target=target, entries=entries, semantic_results=semantic_results,
         assembly=assembly, problems=problems,
@@ -860,53 +874,33 @@ def _symbol_file_id(snapshot: GraphSnapshot, symbol_node_id: str) -> str:
     return ""
 
 
-def _symbol_anchor_node(snapshot: GraphSnapshot, symbol_node_id: str) -> GraphNode | None:
-    nodes = _node_by_id(snapshot)
-    for edge in snapshot.edges:
-        if edge.kind == "ANCHORS" and edge.from_id == symbol_node_id:
-            return nodes.get(edge.to_id)
-    return None
-
-
-def _symbol_match_dict(snapshot: GraphSnapshot, node: GraphNode) -> dict[str, Any]:
-    provider = node.facts.get("provider") if isinstance(node.facts.get("provider"), dict) else {}
-    file_node = _node_by_id(snapshot).get(_symbol_file_id(snapshot, node.id))
-    anchor_node = _symbol_anchor_node(snapshot, node.id)
-    match = {
-        "id": node.id,
-        "kind": node.kind,
-        "name": provider.get("name"),
-        "qualified_name": provider.get("qualified_name"),
-        "symbol_kind": provider.get("kind"),
-        "provider": node.identity.get("provider"),
-        "provider_symbol_id": node.identity.get("provider_symbol_id"),
-        "path": file_node.identity.get("path") if file_node else None,
-    }
-    if anchor_node is not None:
-        match["range"] = {
-            "start_line": anchor_node.identity.get("start_line"),
-            "start_col": anchor_node.identity.get("start_col"),
-            "end_line": anchor_node.identity.get("end_line"),
-            "end_col": anchor_node.identity.get("end_col"),
+def _symbol_matches(
+    snapshot: GraphSnapshot, nodes: dict[str, GraphNode], symbol_paths: dict[str, str],
+    selector: str, *, in_file: str = "",
+) -> list[dict[str, Any]]:
+    matches: dict[str, dict[str, Any]] = {}
+    candidates = ((node, symbol_paths.get(node.id, "")) for node in snapshot.nodes
+                  if not in_file or symbol_paths.get(node.id) == in_file)
+    for node in matching_symbols(selector, candidates):
+        matches[node.id] = {
+            **_node_summary(node),
+            "provider": node.identity.get("provider"),
+            "provider_symbol_id": node.identity.get("provider_symbol_id"),
+            "path": symbol_paths.get(node.id),
         }
-    return match
-
-
-def _match_symbols(snapshot: GraphSnapshot, selector: str, *, in_file: str = "") -> list[GraphNode]:
-    nodes = _node_by_id(snapshot)
-    matches: list[GraphNode] = []
-    for node in snapshot.nodes:
-        if node.kind != "symbol":
-            continue
-        provider = node.facts.get("provider") if isinstance(node.facts.get("provider"), dict) else {}
-        if selector not in {str(provider.get("name") or ""), str(provider.get("qualified_name") or "")}:
-            continue
-        if in_file:
-            file_node = nodes.get(_symbol_file_id(snapshot, node.id))
-            if file_node is None or file_node.identity.get("path") != in_file:
+    if matches:
+        for edge in snapshot.edges:
+            if edge.kind != "ANCHORS" or edge.from_id not in matches:
                 continue
-        matches.append(node)
-    return sorted(matches, key=lambda item: (str(_symbol_match_dict(snapshot, item).get("path") or ""), str(_symbol_match_dict(snapshot, item).get("qualified_name") or ""), item.id))
+            match = matches[edge.from_id]
+            anchor = nodes.get(edge.to_id)
+            if anchor is not None and "range" not in match:
+                match["range"] = {
+                    key: anchor.identity.get(key) for key in ("start_line", "start_col", "end_line", "end_col")
+                }
+    return sorted(matches.values(), key=lambda match: (
+        match["path"] or "", match["qualified_name"] or "", match["id"],
+    ))
 
 
 def _query_warnings(snapshot: GraphSnapshot) -> list[dict[str, str]]:
@@ -1083,7 +1077,7 @@ def _provider_capability_status(
     capabilities = completeness.get("capabilities")
     capabilities = capabilities if isinstance(capabilities, dict) else {}
     status = capabilities.get(capability_name)
-    return status if status in {"unsupported", "unavailable"} else "found"
+    return status if status in {"partial", "unsupported", "unavailable"} else "found"
 
 
 
@@ -1250,6 +1244,32 @@ def _semantic_query_status(snapshot: GraphSnapshot, *, capability_name: str, in_
     return "found", None
 
 
+def graph_query_selector(
+    values: dict[str, str], *, depth: int, in_file: str,
+) -> tuple[tuple[GraphQuerySelectorKind, str] | None, Problem | None]:
+    selectors = [
+        (kind, value) for kind in GRAPH_QUERY_SELECTOR_SCHEMAS
+        if (value := values["import_ref" if kind is GraphQuerySelectorKind.IMPORT else kind.value]).strip()
+    ]
+    if not selectors:
+        return None, Problem("error", "graph_query_selector_required",
+                             "pass exactly one graph query selector: --file, --import, --symbol, --callers-of, --callees-of, --impact-file, or --impact-symbol")
+    if len(selectors) > 1:
+        return None, Problem("error", "graph_query_selector_ambiguous", "pass only one graph query selector")
+    if depth < 1:
+        return None, Problem("error", "graph_query_invalid_depth", "graph query depth must be at least 1")
+    kind, value = selectors[0]
+    schema = GRAPH_QUERY_SELECTOR_SCHEMAS[kind]
+    paths = [(kind.value, value)] if schema.value_field == "path" else []
+    if in_file and "in_file" in schema.optional_fields:
+        paths.append(("in_file", in_file))
+    for option, path in paths:
+        if resolve_repo_selector_path(path).status == RepoSelectorStatus.INVALID:
+            return None, Problem("error", "graph_query_invalid_path",
+                                 f"--{option.replace('_', '-')} must be a relative path in the selected repository")
+    return selectors[0], None
+
+
 def query_graph(
     snapshot: GraphSnapshot,
     *,
@@ -1263,32 +1283,13 @@ def query_graph(
     in_file: str = "",
     depth: int = 1,
 ) -> tuple[dict[str, Any] | None, list[Problem]]:
-    selector_inputs = {
-        GraphQuerySelectorKind.FILE: file,
-        GraphQuerySelectorKind.IMPORT: import_ref,
-        GraphQuerySelectorKind.SYMBOL: symbol,
-        GraphQuerySelectorKind.CALLERS_OF: callers_of,
-        GraphQuerySelectorKind.CALLEES_OF: callees_of,
-        GraphQuerySelectorKind.IMPACT_FILE: impact_file,
-        GraphQuerySelectorKind.IMPACT_SYMBOL: impact_symbol,
-    }
-    selectors = [
-        (kind, selector_inputs[kind])
-        for kind in GRAPH_QUERY_SELECTOR_SCHEMAS
-        if selector_inputs[kind]
-    ]
-    if not selectors:
-        return None, [
-            Problem(
-                "error",
-                "graph_query_selector_required",
-                "pass exactly one graph query selector: --file, --import, --symbol, --callers-of, --callees-of, --impact-file, or --impact-symbol",
-            )
-        ]
-    if len(selectors) > 1:
-        return None, [Problem("error", "graph_query_selector_ambiguous", "pass only one graph query selector")]
-    if depth < 1:
-        return None, [Problem("error", "graph_query_invalid_depth", "graph query depth must be at least 1")]
+    provided = dict(file=file, import_ref=import_ref, symbol=symbol, callers_of=callers_of,
+                    callees_of=callees_of, impact_file=impact_file, impact_symbol=impact_symbol)
+    selection, problem = graph_query_selector(provided, depth=depth, in_file=in_file)
+    if problem:
+        return None, [problem]
+    assert selection is not None
+    selector_kind, value = selection
 
     def query_payload(**kwargs: Any) -> dict[str, Any]:
         payload = _query_payload(
@@ -1311,7 +1312,6 @@ def query_graph(
 
     repo_id = str(snapshot.repository.get("id") or "")
     repository_path = str(snapshot.repository.get("path") or "")
-    selector_kind, value = selectors[0]
     known_file_paths = {
         str(node.identity.get("path") or "")
         for node in snapshot.nodes
@@ -1348,6 +1348,10 @@ def query_graph(
         ]
         return query_payload(query={"type": "file", "path": normalized}, node_ids={wanted}, edges=matched_edges, matches=[_node_summary(nodes[wanted], symbol_paths=symbol_paths)], paths=paths), []
 
+    def missing_status(capability: str, *, in_file: str = "") -> str:
+        coverage = _provider_capability_status(snapshot.completeness, capability_name=capability, in_file=in_file)
+        return "not_found" if coverage == "found" else coverage
+
     if selector_kind is GraphQuerySelectorKind.IMPORT:
         matched_import_nodes = [
             node
@@ -1356,7 +1360,7 @@ def query_graph(
         ]
         matched_ids = {node.id for node in matched_import_nodes}
         if not matched_ids:
-            return empty_query_payload(query={"type": "import", "raw_import": value}, query_status="not_found"), []
+            return empty_query_payload(query={"type": "import", "raw_import": value}, query_status=missing_status("imports")), []
         matched_edges = [edge for edge in snapshot.edges if edge.kind in {"DECLARES_IMPORT", "RESOLVES_TO"} and (edge.to_id in matched_ids or edge.from_id in matched_ids)]
         return query_payload(query={"type": "import", "raw_import": value}, node_ids=set(matched_ids), edges=matched_edges, matches=[_node_summary(node, symbol_paths=symbol_paths) for node in matched_import_nodes]), []
 
@@ -1387,23 +1391,25 @@ def query_graph(
         query_type: GraphQuerySelectorKind,
         raw_symbol: str,
     ) -> tuple[GraphNode | None, dict[str, Any] | None, list[Problem]]:
-        matches = _match_symbols(snapshot, raw_symbol, in_file=normalized_in_file)
+        matches = _symbol_matches(snapshot, nodes, symbol_paths, raw_symbol, in_file=normalized_in_file)
         query: dict[str, Any] = {"type": query_type.value, "symbol": raw_symbol}
         if query_type is GraphQuerySelectorKind.IMPACT_SYMBOL:
             query["depth"] = depth
         if normalized_in_file:
             query["in_file"] = normalized_in_file
         if not matches:
-            return None, empty_query_payload(query=query, query_status="not_found"), []
-        match_payloads = [_symbol_match_dict(snapshot, node) for node in matches]
+            status = missing_status("symbols", in_file=normalized_in_file)
+            _, warning = _semantic_query_status(snapshot, capability_name="symbols", in_file=normalized_in_file)
+            return None, empty_query_payload(query=query, query_status=status, warning=warning), []
+        match_ids = {match["id"] for match in matches}
+        result = query_payload(query=query, node_ids=match_ids, edges=_definition_edges(snapshot, match_ids), matches=matches)
         if len(matches) > 1:
-            result = query_payload(query=query, node_ids={node.id for node in matches}, edges=_definition_edges(snapshot, {node.id for node in matches}), matches=match_payloads)
+            result["query_status"] = "ambiguous"
             return None, result, [Problem("error", "graph_query_ambiguous_symbol", f"graph symbol query matched {len(matches)} symbols; pass --in-file or a qualified name")]
-        return matches[0], query_payload(query=query, node_ids={matches[0].id}, edges=_definition_edges(snapshot, {matches[0].id}), matches=match_payloads), []
+        return nodes[matches[0]["id"]], result, []
 
-    if selector_kind in symbol_selector_kinds:
-        capability_name = "symbols" if selector_kind is GraphQuerySelectorKind.SYMBOL else "calls"
-        semantic_status, semantic_warning = _semantic_query_status(snapshot, capability_name=capability_name, in_file=normalized_in_file)
+    if selector_kind in symbol_selector_kinds - {GraphQuerySelectorKind.SYMBOL}:
+        semantic_status, semantic_warning = _semantic_query_status(snapshot, capability_name="calls", in_file=normalized_in_file)
         if semantic_status in {"unsupported", "unavailable"}:
             query = {"type": selector_kind.value, "symbol": value}
             if selector_kind is GraphQuerySelectorKind.IMPACT_SYMBOL:
@@ -1493,7 +1499,7 @@ def query_graph(
                 if edge.kind == "CALLS" and edge.to_id in frontier:
                     reason = f"depth {distance}: caller depends on changed symbol"
                     next_id = edge.from_id
-                elif edge.kind in {"IMPORTS_FILE", "TESTS_FILE", STRUCTURED_EDGE_KIND} and edge.to_id in frontier:
+                elif edge.kind in {"IMPORTS_FILE", "TESTS_FILE", STRUCTURED_EDGE_KIND} and edge.to_id in frontier and edge.assertion != "candidate":
                     relation = "tests" if edge.kind == "TESTS_FILE" else "uses" if edge.kind == STRUCTURED_EDGE_KIND else "imports"
                     reason = f"depth {distance}: file {relation} changed file"
                     next_id = edge.from_id

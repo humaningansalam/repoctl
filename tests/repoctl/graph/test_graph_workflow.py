@@ -85,9 +85,10 @@ def test_workflow_resolves_live_files_missing_from_the_graph(tmp_path) -> None:
     assert set(ambiguous["candidates"]) == {"fresh.py", "repos/fresh.py"}
 
 
-def test_route_navigation_uses_provider_calls_and_exact_http_requests(tmp_path) -> None:
+@pytest.mark.parametrize("decorator", ["@router.post('/run')", "@router.post(path='/run')", "@app.post(rule='/run')"])
+def test_route_navigation_uses_provider_calls_and_exact_http_requests(tmp_path, decorator) -> None:
     repo, snapshot = _build(tmp_path, {
-        "api.py": "from service import run\n@router.post('/run')\ndef handler():\n    return run()\n",
+        "api.py": f"from service import run\n{decorator}\ndef handler():\n    return run()\n",
         "service.py": "def run():\n    return 42\n",
         "consumer.py": "from service import run\ndef consume():\n    return run()\n",
         "tests/test_service.py": "from service import run\ndef test_run():\n    assert run() == 42\n",
@@ -210,6 +211,20 @@ def test_read_error_is_not_reported_as_an_empty_file(tmp_path, monkeypatch) -> N
     assert result["completeness"]["source_bytes_scanned"] == 0
 
 
+
+
+def test_route_search_reports_uninspected_languages(tmp_path) -> None:
+    _write(tmp_path, "router.ts", "app.get('/status', handler);\n")
+    _write(tmp_path, "known.py", "value = 1\n")
+    snapshot = _snapshot(["router.ts", "known.py"])
+    for scope in [{}, {"in_file": "router.ts"}]:
+        result = _query(tmp_path, snapshot, route="/status", **scope)
+        assert result["status"] == "partial"
+        assert result["completeness"]["skipped_sources"] == [
+            {"path": "router.ts", "reason": "route_analysis_unsupported"},
+        ]
+        assert result["completeness"]["source_scan_complete"] is False
+    assert _query(tmp_path, snapshot, route="/status", in_file="known.py")["status"] == "not_found"
 
 
 def test_successfully_read_empty_source_can_report_not_found(tmp_path) -> None:
@@ -385,3 +400,35 @@ def test_handler_return_dependencies_follow_assignments_and_terminate_cycles() -
     assert workflow.collect_route_value_flow(function) == {("load", "manager")}
     cycle = ast.parse("def handler():\n    first = second\n    second = first\n    return first\n").body[0]
     assert workflow.collect_route_value_flow(cycle) == set()
+
+
+def test_same_name_constructor_and_cross_file_symbols_use_the_same_selection(tmp_path) -> None:
+    from tools.repoctl.graph import query_graph
+
+    files = ["a.dart", "b.dart"]
+    symbols = [
+        ("app", "a.dart", "App"), ("ctor", "a.dart", "App.App"),
+        ("one", "a.dart", "One.render"), ("two", "a.dart", "Two.render"),
+        ("other", "b.dart", "Other.App"),
+    ]
+    snapshot = _snapshot(files, symbols)
+    snapshot.completeness["provider_coverage"] = {
+        capability: {"analyzed_paths": files, "status": "complete"} for capability in ("symbols", "calls")
+    }
+    for path in files:
+        _write(tmp_path, path, "// Source indexed by the provider.\n")
+    for selector, in_file, expected in (
+        ("App", "a.dart", {"App"}),
+        ("App.App", "", {"App.App"}),
+        ("App", "", {"App", "Other.App"}),
+        ("render", "a.dart", {"One.render", "Two.render"}),
+    ):
+        result = _query(tmp_path, snapshot, symbol=selector, in_file=in_file)
+        entries = result["implementations"] if len(expected) > 1 else result["stages"]["implementation"]
+        assert {entry["symbol"] for entry in entries} == expected
+        assert (result["status"] == "ambiguous") == (len(expected) > 1)
+        for flag in ("symbol", "callers_of", "callees_of", "impact_symbol"):
+            data, problems = query_graph(snapshot, **{flag: selector}, in_file=in_file)
+            assert {item["qualified_name"] for item in data["matches"]} == expected
+            assert (data["query_status"] == "ambiguous") == (len(expected) > 1)
+            assert [p.code for p in problems] == (["graph_query_ambiguous_symbol"] if len(expected) > 1 else [])

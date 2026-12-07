@@ -2,17 +2,17 @@ from __future__ import annotations
 
 import ast
 import symtable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
 from .language_profiles import index_dart, language_for_path
 from .inventory import InventoryFile, file_inventory
 from .repositories import RepoTarget
-from .io import Problem
+from .io import MAX_SOURCE_BYTES, Problem, read_utf8_source
 
 
-CODE_INDEX_INPUT_VERSION = 12
+CODE_INDEX_INPUT_VERSION = 13
 
 
 @dataclass(frozen=True, order=True)
@@ -48,6 +48,8 @@ class CodeIndexEntry:
     module_bindings: tuple[str, ...] = ()
     module_certain_bindings: tuple[str, ...] = ()
     module_wildcard_import: bool = False
+    change: str = ""
+    old_path: str = ""
 
     def __post_init__(self) -> None:
         for field_name in ("symbols", "imports", "calls"):
@@ -78,6 +80,10 @@ class CodeIndexEntry:
         }
         if self.parse_error:
             data["parse_error"] = self.parse_error
+        if self.change:
+            data["change"] = self.change
+        if self.old_path:
+            data["old_path"] = self.old_path
         return data
 
 
@@ -257,11 +263,17 @@ def _index_file(repo: Path, file: InventoryFile) -> CodeIndexEntry:
 
     path = repo / file.path
     try:
-        text = path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        return CodeIndexEntry(file.path, file.workspace_path, language, file.classification, [], [], [], "skipped", "non-utf8 file")
+        _, text, reason = read_utf8_source(path, path.stat())
     except OSError as exc:
         return CodeIndexEntry(file.path, file.workspace_path, language, file.classification, [], [], [], "parse_error", str(exc))
+    if text is None:
+        message = {
+            "binary": "binary file", "non_utf8": "non-utf8 file", "not_regular": "not a regular file",
+            "size_limit": f"source exceeds {MAX_SOURCE_BYTES} bytes",
+        }[reason]
+        status = "parse_error" if reason == "size_limit" else "skipped"
+        return CodeIndexEntry(file.path, file.workspace_path, language, file.classification, [], [], [], status, message)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
 
     if language == "python":
         (
@@ -346,12 +358,16 @@ def build_code_index_from_inventory(
             and previous.language == language_for_path(file.path)
             and not excluded_boundary_changed
         )
-        if can_reuse:
-            entries.append(_reused_index_entry(file, previous))
+        if file.change == "deleted":
+            entry = CodeIndexEntry(file.path, file.workspace_path, language_for_path(file.path),
+                                   file.classification, [], [], [], "skipped")
+        elif can_reuse:
+            entry = _reused_index_entry(file, previous)
             reused += 1
         else:
-            entries.append(_index_file(target.root_path, file))
+            entry = _index_file(target.root_path, file)
             reindexed += 1
+        entries.append(replace(entry, change=file.change, old_path=file.old_path) if file.change else entry)
     returned = len(entries)
     summary = {
         "total": total_before_limit,
@@ -363,6 +379,7 @@ def build_code_index_from_inventory(
         "parse_error": sum(1 for entry in entries if entry.parse_status == "parse_error"),
         "reindexed": reindexed,
         "reused": reused,
+        "excluded_path_roles": inventory_meta.get("summary", {}).get("excluded_path_roles", {}),
         "languages": {
             language: sum(1 for entry in entries if entry.language == language)
             for language in sorted({entry.language for entry in entries})

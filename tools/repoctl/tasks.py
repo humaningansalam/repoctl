@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from .io import Problem, RepoctlError, publish_text
 from .markdown import (
-    escape_inline_text, parse_frontmatter, plain_text_block, record_section_entry,
+    escape_inline_text, insert_document_block, parse_frontmatter, plain_text_block, record_section_entry,
     replace_frontmatter_line, section_body, section_ranges,
 )
 
@@ -56,6 +56,15 @@ class Task:
         return str(self.frontmatter.get("repo_id") or "")
 
 
+    def identity(self) -> dict[str, str]:
+        return {"id": self.id, "title": self.title, "status": self.status,
+                "path": self.rel_path, "repo_id": self.repo_id, "parent": self.parent}
+
+
+def task_folders(root: Path) -> tuple[Path, Path]:
+    return root / "docs/tasks", root / "docs/archive/tasks"
+
+
 def _read_text(path: Path) -> str:
     with path.open(encoding="utf-8", newline="") as source:
         return source.read()
@@ -70,19 +79,62 @@ def _contained_path(root: Path, path: Path) -> None:
         raise RepoctlError("Task files cannot be symlinks", code="invalid_task_path", path=str(path))
 
 
-def load_task(path: Path, root: Path) -> Task:
+def _legacy_metadata(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(_read_text(path))
+    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _declares_v1_contract(root: Path) -> bool:
+    contract = _legacy_metadata(root / "docs/template-contract.json")
+    return (contract.get("schema") == "agent-handoff-template.document-contract"
+            and re.fullmatch(r"1\.[0-9]+\.[0-9]+", str(contract.get("version"))) is not None)
+
+
+def _v1_task_form(root: Path, path: Path, task_id: str) -> bool:
+    return (task_id == "T-YYYYMMDDHHMMSSZ" and path.parent == root / "docs/tasks"
+            and path.name in {"TEMPLATE.md", "PARENT_TEMPLATE.md"} and _declares_v1_contract(root))
+
+
+def load_task(path: Path, root: Path, *, require_id: bool = True) -> Task:
     _contained_path(root, path)
     text = _read_text(path)
-    fields, body = parse_frontmatter(text)
-    return Task(path, path.relative_to(root).as_posix(), fields, body, source_text=text)
+    relative = path.relative_to(root).as_posix()
+    try:
+        fields, body = parse_frontmatter(text)
+    except RepoctlError as exc:
+        raise RepoctlError(str(exc), code=exc.code, path=relative) from exc
+    task = Task(path, relative, fields, body, source_text=text)
+    if require_id and _v1_task_form(root, path, task.id):
+        raise RepoctlError("This is an unfilled v1 Task form", code="task_template_placeholder", path=relative)
+    if require_id and not task.id:
+        raise RepoctlError("Task has no id", code="missing_task_id", path=relative)
+    return task
 
 
-def load_tasks(root: Path) -> list[Task]:
+def load_tasks(root: Path, *, problems: list[Problem] | None = None) -> list[Task]:
     tasks: list[Task] = []
-    for folder in (root / "docs/tasks", root / "docs/archive/tasks"):
-        for path in sorted(folder.glob("*.md")):
-            task = load_task(path, root)
-            if task.id or path.name.startswith("T-"):
+    for folder in task_folders(root):
+        try:
+            paths = sorted(path for path in folder.iterdir() if path.suffix == ".md")
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            if problems is None:
+                raise
+            problems.append(Problem.from_error(error, path=folder.relative_to(root).as_posix()))
+            continue
+        for path in paths:
+            try:
+                task = load_task(path, root, require_id=False)
+            except (RepoctlError, OSError, UnicodeError) as error:
+                if problems is None:
+                    raise
+                problems.append(Problem.from_error(error, path=path.relative_to(root).as_posix()))
+                continue
+            if (task.id or path.name.startswith("T-")) and not _v1_task_form(root, path, task.id):
                 tasks.append(task)
     return tasks
 
@@ -107,11 +159,11 @@ def _read_task_ids(path: Path, root: Path) -> set[str]:
     return identities
 
 
-def resolve_task(root: Path, task_id: str) -> Task:
+def resolve_task(root: Path, task_id: str, *, identities: dict[Path, list[str]] | None = None) -> Task:
     raw = str(task_id).strip()
     if not raw or any(character in raw for character in "\x00\r\n"):
         raise RepoctlError("Task reference is empty or contains a control character", code="invalid_task_reference")
-    folders = (root / "docs/tasks", root / "docs/archive/tasks")
+    folders = task_folders(root)
     reference = raw.replace("\\", "/").removeprefix("./")
 
     is_document_path = reference.endswith(".md") and "/" in reference
@@ -127,16 +179,19 @@ def resolve_task(root: Path, task_id: str) -> Task:
     filename_matches: set[Path] = set()
     # Generated and human-authored filenames have equal standing. Inspect all
     # identities, then read the selected body; unrelated damage does not block it.
-    for folder in folders:
-        for path in sorted(folder.glob("*.md")):
-            if path.name == reference and (path.is_file() or path.is_symlink()):
-                filename_matches.add(path)
+    paths = (path for folder in folders for path in sorted(folder.glob("*.md"))) if identities is None else identities
+    for path in paths:
+        if path.name == reference and (path.is_file() or path.is_symlink()):
+            filename_matches.add(path)
+        if identities is None:
             try:
-                identities = _read_task_ids(path, root)
+                path_ids = _read_task_ids(path, root)
             except (RepoctlError, OSError, UnicodeError):
                 continue
-            if raw in identities:
-                id_matches.add(path)
+        else:
+            path_ids = identities[path]
+        if raw in path_ids and not _v1_task_form(root, path, raw):
+            id_matches.add(path)
     if len(id_matches) > 1:
         raise RepoctlError(f"Task id is ambiguous: {raw}", code="duplicate_task_id")
     matches = filename_matches | id_matches
@@ -163,10 +218,17 @@ class TaskEdit:
 
 
 def apply_task_edit(root: Path, edit: TaskEdit) -> None:
+    if _declares_v1_contract(root):
+        raise RepoctlError(
+            "This workspace declares the v1 Task contract. Follow its Task instructions for changes.",
+            code="legacy_task_lifecycle", path="docs/template-contract.json",
+        )
     path = root / edit.path
     _contained_path(root, path)
     publish_text(path, edit.text, original_text=edit.original_text,
                  changed_code="task_changed", display_path=edit.path)
+    from .task_index import refresh_task_index_entry
+    refresh_task_index_entry(root, edit.path)
 
 
 def utc_stamp() -> str:
@@ -217,8 +279,6 @@ def prepare_task_create(
 
 def _open_task(root: Path, task_id: str) -> Task:
     task = resolve_task(root, task_id)
-    if not task.id:
-        raise RepoctlError("Task has no id", code="missing_task_id", path=task.rel_path)
     if task.status not in TASK_STATUSES:
         raise RepoctlError(f"Unknown Task status: {task.status}", code="invalid_task_status", path=task.rel_path)
     if task.status in CLOSED_STATUSES:
@@ -239,8 +299,40 @@ def _prepare_status_change(task: Task, status: str, *, note: str = "") -> TaskEd
         if status == "blocked":
             scalar = json.dumps(note, ensure_ascii=False)
             text = replace_frontmatter_line(text, "blocked_reason", scalar)
-        text = _record_lifecycle_note(text, note)
+        text = _record_lifecycle_note(text, note, status=status)
     return TaskEdit(task.id, task.rel_path, text, original)
+
+
+def prepare_task_handoff(root: Path, task_id: str, message: str) -> tuple[TaskEdit, str]:
+    """Replace the pending handoff without touching status or neighboring sections."""
+    task = _open_task(root, task_id)
+    if not message.strip():
+        raise RepoctlError("A Handoff needs a next step or current state", code="empty_handoff")
+    if section_ranges(message):
+        raise RepoctlError("Handoff cannot introduce a Task section", code="invalid_handoff", path=task.rel_path)
+    body = task.body
+    sections = section_ranges(body)
+    matches = [section for section in sections if section.heading == "## Handoff"]
+    if len(matches) > 1:
+        raise RepoctlError("The Task has multiple Handoff sections", code="duplicate_section", path=task.rel_path)
+    if matches:
+        section = matches[0]
+        original = body[:section.body_start] + body[section.end:]
+        position = section.body_start
+        block = message.strip("\r\n")
+    else:
+        original = body
+        position = len(body)
+        block = "## Handoff\n\n" + message.strip("\r\n")
+    updated, _ = insert_document_block(original, position, block)
+    expected = [section.heading for section in sections]
+    if not matches:
+        expected.append("## Handoff")
+    if [section.heading for section in section_ranges(updated)] != expected:
+        raise RepoctlError("Handoff would consume or introduce a Task section; check its headings and fences",
+                           code="invalid_handoff", path=task.rel_path)
+    text = _replace_task_body(task.source_text, body, updated)
+    return TaskEdit(task.id, task.rel_path, text, task.source_text), task.status
 
 
 def prepare_task_start(root: Path, task_id: str) -> TaskEdit:
@@ -259,11 +351,24 @@ def prepare_task_block(root: Path, task_id: str, *, reason: str = "") -> TaskEdi
     return _prepare_status_change(_open_task(root, task_id), "blocked", note=reason)
 
 
-def _record_lifecycle_note(text: str, message: str) -> str:
+def _replace_task_body(text: str, body: str, updated: str) -> str:
+    prefix = text[:len(text) - len(body)]
+    if not re.search(r"\r\n?|\n", body) and (line_end := re.search(r"\r\n?|\n", prefix)):
+        newline = line_end.group()
+        updated = updated.replace("\n", newline)
+        if not prefix.endswith(("\r", "\n")):
+            prefix += newline
+    return prefix + updated
+
+
+def _record_lifecycle_note(text: str, message: str, *, status: str) -> str:
     message = re.sub(r"\r\n?|\n", "\n", message.strip("\r\n"))
-    entry = f"{utc_stamp()}: {plain_text_block(message)}"
+    heading = "Result" if status == "done" else "Execution Log"
+    entry = plain_text_block(message)
+    if status != "done":
+        entry = f"{utc_stamp()}: {entry}"
     _, body = parse_frontmatter(text)
-    return text[:len(text) - len(body)] + record_section_entry(body, "Execution Log", entry)
+    return _replace_task_body(text, body, record_section_entry(body, heading, entry))
 
 
 def task_handoff_body(task: Task) -> str | None:
@@ -294,16 +399,19 @@ def validate_tasks(tasks: list[Task]) -> list[Problem]:
         for heading, count in headings.items():
             if count > 1 and heading in {"## Handoff", "## Execution Log"}:
                 problems.append(Problem("error", "duplicate_section", f"Duplicate section: {heading}", task.rel_path))
+    checked: set[str] = set()
     for task in tasks:
         if task.parent and task.parent not in by_id:
             problems.append(Problem("warning", "missing_parent", f"Parent Task not found: {task.parent}", task.rel_path))
-        path: list[str] = []
+        positions: dict[str, int] = {}
         current = task.id
-        while current in by_id:
-            if current in path:
-                if current == task.id:
-                    problems.append(Problem("warning", "parent_cycle", "Parent relation is cyclic: " + " -> ".join([*path, current]), task.rel_path))
-                break
-            path.append(current)
+        while current in by_id and current not in checked and current not in positions:
+            positions[current] = len(positions)
             current = by_id[current].parent
+        if current in positions:
+            cycle = list(positions)[positions[current]:]
+            message = "Parent relation is cyclic: " + " -> ".join([*cycle, current])
+            for member in cycle:
+                problems.append(Problem("warning", "parent_cycle", message, by_id[member].rel_path))
+        checked.update(positions)
     return problems

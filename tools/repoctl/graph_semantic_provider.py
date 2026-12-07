@@ -26,8 +26,22 @@ PROVIDER_INPUT_VERSIONS = {
     "typescript_compiler": 4,
     "dart_analyzer": 3,
     "csharp_roslyn": 2,
-    "tree_sitter_structural": 4,
+    "tree_sitter_structural": 5,
 }
+
+
+def provider_file_identity(path: Path | None) -> dict[str, object] | None:
+    if path is None:
+        return None
+    resolved = path.resolve()
+    try:
+        info = resolved.stat()
+    except OSError as exc:
+        return {"path": resolved.as_posix(), "unavailable": type(exc).__name__}
+    return {
+        "path": resolved.as_posix(),
+        "stat": [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns],
+    }
 
 
 def _python_result(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -148,6 +149,25 @@ class GraphNode:
         if self.facts:
             data["facts"] = self.facts
         return data
+
+
+def matching_symbols(
+    selector: str, located_nodes: Iterable[tuple[GraphNode, str]],
+) -> list[GraphNode]:
+    """Prefer a qualified match within its file; keep other files' candidates."""
+    matches = []
+    exact_paths = set()
+    for node, path in located_nodes:
+        provider = node.facts.get("provider")
+        if node.kind != "symbol" or not isinstance(provider, dict):
+            continue
+        qualified = str(provider.get("qualified_name") or "")
+        exact = selector == qualified
+        if exact and path:
+            exact_paths.add(path)
+        if exact or selector in (provider.get("name"), qualified.rsplit(".", 1)[-1]):
+            matches.append((node, path, exact))
+    return [node for node, path, exact in matches if exact or path not in exact_paths]
 
 
 @dataclass(frozen=True)

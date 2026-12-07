@@ -224,10 +224,6 @@ def repo_changed_entries(root: Path, target: RepoTarget | None = None) -> tuple[
     return changes, state
 
 
-def _sha256_bytes(data: bytes) -> str:
-    return "sha256:" + hashlib.sha256(data).hexdigest()
-
-
 def _git_bytes_result(repo: Path, args: list[str]) -> _GitBytesResult:
     try:
         result = subprocess.run(
@@ -270,6 +266,8 @@ def _stat_probe(path: Path) -> dict[str, Any]:
         return {"kind": "missing"}
     probe: dict[str, Any] = {
         "mode": f"{stat.S_IMODE(file_stat.st_mode):04o}",
+        "device": file_stat.st_dev,
+        "inode": file_stat.st_ino,
         "size": int(file_stat.st_size),
         "mtime_ns": int(file_stat.st_mtime_ns),
         "ctime_ns": int(file_stat.st_ctime_ns),
@@ -344,11 +342,12 @@ def repo_file_state_records(
         kind = str(probe["stat"].get("kind") or "")
         if kind == "file":
             try:
-                content = (repo / path).read_bytes()
+                with (repo / path).open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256")
                 if _stat_probe(repo / path) != file_stat:
                     return {}, RepoGitState(False, f"{path}: source changed while it was being read",
                                             selected.id, selected.display_path, GitObservationProblem.FILE_CHANGED.value)
-                record["content_sha256"] = _sha256_bytes(content)
+                record["content_sha256"] = "sha256:" + digest.hexdigest()
             except OSError as exc:
                 return {}, RepoGitState(False, f"{path}: {exc}", selected.id, selected.display_path,
                                         GitObservationProblem.FILE_UNREADABLE.value)

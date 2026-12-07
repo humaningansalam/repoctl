@@ -1,7 +1,9 @@
 [project]
 name = "repoctl"
-version = "2.0.10"
+version = "2.1.0"
 description = "Markdown tasks and project source navigation"
+readme = "README.md"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["markdown-it-py>=4.3,<5"]
 
@@ -10,8 +12,17 @@ dependencies = ["markdown-it-py>=4.3,<5"]
 # continue without a compiled language parser installed.
 structural = ["tree-sitter-language-pack>=0.12,<1"]
 
-[tool.uv]
-package = false
+[project.scripts]
+repoctl = "repoctl.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9.16,<0.10"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = "tools"
+source-include = ["tools/__init__.py", "scripts/repoctl", "tests/**", "docs/contracts/**", "CONTRIBUTING.md", "uv.lock"]
+source-exclude = ["tools/repoctl/providers/.dart_tool/**"]
 
 [dependency-groups]
 dev = [

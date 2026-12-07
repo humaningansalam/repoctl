@@ -111,6 +111,20 @@ def test_backlog_list_does_not_attach_unindented_comments_to_raw_block(tmp_path:
     assert payload["data"]["items"][0]["line_end"] == payload["data"]["items"][0]["line_start"]
 
 
+def test_duplicate_add_keeps_original_addressable(tmp_path: Path, capsys) -> None:
+    argv = ["--workspace-root", str(tmp_path), "backlog"]
+    assert main([*argv, "add", "Review renewal", "--json"]) == 0
+    original = json.loads(capsys.readouterr().out)["data"]["item"]
+    board = tmp_path / "docs/BOARD.md"
+    before = board.read_bytes()
+
+    assert main([*argv, "add", "Review renewal", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["problems"][0]["code"] == "duplicate_backlog_id"
+    assert board.read_bytes() == before
+    assert main([*argv, "remove", original["id"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["item"] == original
+
+
 def test_backlog_duplicate_raw_blocks_cannot_be_removed_by_ambiguous_id(tmp_path: Path, monkeypatch, capsys) -> None:
     write_workspace(tmp_path)
     (tmp_path / "docs/BOARD.md").write_text("# BOARD\n\n## Board\n\n## Backlog\n\n- Duplicate item\n- Duplicate item\n", encoding="utf-8")

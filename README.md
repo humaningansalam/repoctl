@@ -4,14 +4,16 @@ repoctl manages Markdown Tasks, searches project source and stores authored Know
 
 ## Run from Git
 
-Python 3.11 or newer is required. Prepare the checkout's environment:
+Install the 2.1 wheel with `pip install ./repoctl-2.1.0-py3-none-any.whl` to use the `repoctl` executable. The installed command and the Git launcher provide the same operations. Dart analysis requires the SDK and the locked analyzer packages described below.
+
+Use Python 3.11 or newer. For Tasks, Board, Knowledge and text search, install the core runtime in this checkout:
 
 ```sh
-uv sync --locked --extra structural
+uv sync --locked --no-dev
 ./scripts/repoctl --help
 ```
 
-The launcher uses the checkout's `.venv` when present, otherwise `python3`. Set `PYTHON` to select an interpreter. The `structural` extra installs tree-sitter parsers. After updating the Git checkout, run the same `uv sync` command to synchronize its dependencies.
+The launcher uses the checkout's `.venv` when present, otherwise `python3`. Set `PYTHON` to select an interpreter. For structural source navigation, use `uv sync --locked --no-dev --extra structural` to add tree-sitter parsers. After updating the Git checkout, repeat the sync command for the features you use.
 
 Dart analysis uses a Dart SDK on `PATH` and the locked dependencies in `tools/repoctl/providers/`. Prepare those dependencies from the repoctl checkout:
 
@@ -31,7 +33,7 @@ Call this checkout's executable directly from the project workspace. For a works
 
 The Task examples below use this sibling layout and run from the workspace root. Adjust the relative path for another layout. Updating the repoctl checkout updates the shared runtime.
 
-Without an explicit selection, commands walk upward from the current directory to the nearest `docs/tasks/`, `docs/repoctl.json` or Git boundary. When running from a nested product checkout, select the owning workspace with `--workspace-root` or `REPOCTL_WORKSPACE_ROOT`; its path is relative to the current directory.
+Inside a registered product checkout or a workspace's direct `repos/` checkout, commands discover its owning workspace and can select the current product. From a multi-product workspace root, pass `--repo-id` for product navigation. `--workspace-root` or `REPOCTL_WORKSPACE_ROOT` explicitly selects a workspace.
 
 ## Task documents
 
@@ -40,6 +42,7 @@ Each Task is an editable Markdown file under `docs/tasks/`. Frontmatter contains
 ```sh
 ../repoctl/scripts/repoctl --workspace-root . task create "Change title" --start --json
 ../repoctl/scripts/repoctl --workspace-root . task show T-... --json
+../repoctl/scripts/repoctl --workspace-root . task handoff T-... --body "Compare the result with src/reader.py" --json
 ../repoctl/scripts/repoctl --workspace-root . task finish T-... --json
 ```
 
@@ -53,7 +56,7 @@ Creation supplies metadata and a title. Add `--body-file <PATH>` to use an exist
 
 ## Repositories and source navigation
 
-`repo list` shows registered repositories and detected candidates. `repo adopt` registers a selected Git root. Product repositories may live directly in `repos/` or in a collection under `repos/<name>/`.
+`repo list` shows registered repositories and detected candidates. `repo adopt` registers a selected Git root. Product repositories may live directly in `repos/` or in a collection under `repos/<name>/`. `repo list` suggests usable IDs even for directory names containing spaces or non-Latin characters. Use `repo adopt <path> --id <id>` to choose a name, or `repo adopt --all` to register all candidates with the suggested IDs.
 
 Use `--repo-id <ID>` to select a repository for source operations:
 
@@ -63,13 +66,17 @@ Use `--repo-id <ID>` to select a repository for source operations:
 - `graph query` follows indexed file, symbol and dependency relationships.
 - `graph workflow` finds the implementation of a route or symbol.
 
-Graph state lives under `.repoctl-state/`. Query results describe the sources and analysis coverage. See the [Graph contract](docs/contracts/repoctl-graph-contract.md) for selectors and result fields.
+Graph state lives under `.repoctl-state/`. Query and workflow read the saved snapshot and report freshness and provider coverage. Run the returned build command to refresh or recover the snapshot. See the [Graph contract](docs/contracts/repoctl-graph-contract.md) for selectors and result fields.
 
 ## Knowledge
 
-Knowledge is an independently authored fact, decision or explanation kept for later use. `knowledge add` requires a claim through `--claim` or `--claim-file`. A reason, free-form `--kind` label, sources, applicability paths, replacements and author are optional.
+`task finish <ID> --summary "..."` records the outcome under `## Result` in the same Task. On resume, `related_tasks` lists relevant completed work in the same scope. The separate `knowledge` collection contains active notes. To publish a nonempty `## Knowledge` section with its Task provenance, run `knowledge add --from-task <ID>`. Use `--section Decisions` or `--section Result` to choose another authored section, and `--source <PATH>` to cite supporting evidence.
 
-Knowledge commands select workspace notes by default. `--repo-id <ID>` associates a note with that repository ID. `--source <PATH>` cites an existing workspace-relative file and records its content hash. `--applies-to <PATH>` records a path relative to the associated repository, or to the workspace for workspace notes.
+For work without a Task, save a decision and its supporting source path in a Markdown file under `docs/knowledge/`. It becomes searchable directly. An optional `repo_id` in its YAML frontmatter scopes a note to a product.
+
+Use `knowledge add --claim …` or `--claim-file …` to save a separate decision during work. It supports a reason, source citations, applicability paths, replacements and an author.
+
+`knowledge query` searches the current workspace and its products. `knowledge show <ID>` opens a result directly. `knowledge status` and `knowledge check` use the same default scope. Use `--workspace` or `--repo-id <ID>` to narrow these reads. A Task's `repo_id` sets the scope of its Knowledge. A separate `knowledge add` takes a registered `--repo-id <ID>` for a product or `--workspace` for the workspace. `--source <PATH>` cites an existing workspace-relative file and records its content hash. `--applies-to <PATH>` records a path relative to the associated repository, or to the workspace for workspace notes.
 
 `knowledge query` searches active notes and reports which terms matched. A negative `--limit` returns all matches; zero returns counts only. `knowledge show` reads one record. Source observations distinguish `unchanged`, `changed`, `missing` and `unavailable`; `unavailable` means the file could not be read. Use `--replaces <ID>` when a new note corrects an earlier one; `query --include-superseded` includes replaced notes.
 
