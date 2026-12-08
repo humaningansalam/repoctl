@@ -9,6 +9,7 @@ import pytest
 from tools.repoctl.code_index import CodeIndexEntry
 from tools.repoctl import graph_dart_provider
 from tools.repoctl.graph import query_graph
+from tools.repoctl.graph_model import file_id
 from tools.repoctl.graph_dart_provider import _dart_executable, _helper_executable, _helper_package, _rpc_invocations, build_dart_semantics
 from tools.repoctl.graph_semantic_model import (
     RpcInvocationContract,
@@ -336,6 +337,38 @@ def test_dart_rpc_provider_unavailability_is_typed_and_has_no_fallback(tmp_path:
     assert "rpc" in result.failures[0].capability
 
 
+def _sql_entry(path: str) -> CodeIndexEntry:
+    return CodeIndexEntry(
+        path=path, workspace_path=f"repos/{path}", language="sql", classification="source",
+        symbols=[], imports=[], calls=[],
+    )
+
+
+def _rpc_fact(routine: str, schema: RpcSchemaSelection, end_offset: int, *, params: tuple[str, ...] = ()) -> RpcInvocationFact:
+    return RpcInvocationFact(
+        fact_id=f"rpc:{routine}",
+        repository_id="main",
+        path="lib/client.dart",
+        provider="dart_analyzer",
+        language="dart",
+        content_sha256="sha256:" + "0" * 64,
+        start_offset=0,
+        end_offset=end_offset,
+        resolved_callee_identity="package:supabase/src/supabase_client.dart#SupabaseClient.rpc",
+        receiver_type="SupabaseClient",
+        invocation=RpcInvocationContract(RpcInvocationStatus.VALID),
+        schema_selection=schema,
+        routine_status=RpcRoutineStatus.KNOWN,
+        routine=routine,
+        routine_reason_code=None,
+        params_status=RpcParamsStatus.COMPLETE,
+        param_names=params,
+        params_reason_code=None,
+        syntactic_argument_count=2 if params else 1,
+        anchor=SourceAnchor("lib/client.dart", 1, 0, 1, end_offset),
+    )
+
+
 def test_builtin_alias_drop_removes_function_without_stale_rpc_candidate(tmp_path: Path) -> None:
     repo = tmp_path / "repos"
     (repo / "lib").mkdir(parents=True)
@@ -347,35 +380,9 @@ def test_builtin_alias_drop_removes_function_without_stale_rpc_candidate(tmp_pat
         "DROP FUNCTION IF EXISTS public.aliased(int4);\n",
         encoding="utf-8",
     )
-    entries = [
-        _entry(),
-        CodeIndexEntry(path='sql/functions.sql', workspace_path='repos/sql/functions.sql', language='sql', classification='source', symbols=[], imports=[], calls=[]),
-    ]
-    fact = RpcInvocationFact(
-        fact_id="rpc:alias-drop",
-        repository_id="main",
-        path="lib/client.dart",
-        provider="dart_analyzer",
-        language="dart",
-        content_sha256="sha256:" + "0" * 64,
-        start_offset=0,
-        end_offset=42,
-        resolved_callee_identity="package:supabase/src/supabase_client.dart#SupabaseClient.rpc",
-        receiver_type="SupabaseClient",
-        invocation=RpcInvocationContract(RpcInvocationStatus.VALID),
-        schema_selection=RpcSchemaSelection(
-            RpcSchemaStatus.UNKNOWN,
-            reason_code=RpcSchemaReasonCode.SCHEMA_NOT_OBSERVED,
-        ),
-        routine_status=RpcRoutineStatus.KNOWN,
-        routine="aliased",
-        routine_reason_code=None,
-        params_status=RpcParamsStatus.COMPLETE,
-        param_names=("id",),
-        params_reason_code=None,
-        syntactic_argument_count=2,
-        anchor=SourceAnchor("lib/client.dart", 1, 0, 1, 42),
-    )
+    entries = [_entry(), _sql_entry("sql/functions.sql")]
+    schema = RpcSchemaSelection(RpcSchemaStatus.UNKNOWN, reason_code=RpcSchemaReasonCode.SCHEMA_NOT_OBSERVED)
+    fact = _rpc_fact("aliased", schema, 42, params=("id",))
 
     result = build_structured_file_relations(
         repo,
@@ -412,33 +419,8 @@ def test_dart_rpc_requires_matching_namespace_evidence_to_link(
         "CREATE FUNCTION private.selected() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n",
         encoding="utf-8",
     )
-    entries = [
-        _entry(),
-        CodeIndexEntry(path='sql/public.sql', workspace_path='repos/sql/public.sql', language='sql', classification='source', symbols=[], imports=[], calls=[]),
-        CodeIndexEntry(path='sql/private.sql', workspace_path='repos/sql/private.sql', language='sql', classification='source', symbols=[], imports=[], calls=[]),
-    ]
-    fact = RpcInvocationFact(
-        fact_id="rpc:known-schema",
-        repository_id="main",
-        path="lib/client.dart",
-        provider="dart_analyzer",
-        language="dart",
-        content_sha256="sha256:" + "0" * 64,
-        start_offset=0,
-        end_offset=22,
-        resolved_callee_identity="package:supabase/src/supabase_client.dart#SupabaseClient.rpc",
-        receiver_type="SupabaseClient",
-        invocation=RpcInvocationContract(RpcInvocationStatus.VALID),
-        schema_selection=RpcSchemaSelection(RpcSchemaStatus.KNOWN, schema="public"),
-        routine_status=RpcRoutineStatus.KNOWN,
-        routine="selected",
-        routine_reason_code=None,
-        params_status=RpcParamsStatus.COMPLETE,
-        param_names=(),
-        params_reason_code=None,
-        syntactic_argument_count=1,
-        anchor=SourceAnchor("lib/client.dart", 1, 0, 1, 22),
-    )
+    entries = [_entry(), _sql_entry("sql/public.sql"), _sql_entry("sql/private.sql")]
+    fact = _rpc_fact("selected", RpcSchemaSelection(RpcSchemaStatus.KNOWN, schema="public"), 22)
 
     result = build_structured_file_relations(
         repo,
@@ -469,6 +451,20 @@ def test_graph_preserves_dart_rpc_uncertainty_without_claiming_links(tmp_path: P
     write_workspace(tmp_path)
     repo = tmp_path / "repos"
     init_repo(repo)
+    cases = [
+        ("'linked', params: {'id': 1}", "linked", "incomplete", "schema_not_observed", 1),
+        ("'another'", "another", "incomplete", "schema_not_observed", 1),
+        ("'missing'", "missing", "unresolved", None, None),
+        ("'ambiguous', params: {'id': 1}", "ambiguous", "incomplete", "schema_not_observed", 2),
+        ("routineName", "<dynamic>", "incomplete", None, None),
+        ("'partial', params: {'id': 1, ...dynamicParams}", "partial", "incomplete", None, None),
+        ("'empty_key', params: {'': 1}", "empty_key", "unresolved", "parameter_contract_mismatch", None),
+        ("'dropped'", "dropped", "unresolved", None, None),
+        ("'invalid_extra', 'oops'", "invalid_extra", "incomplete", "unexpected_argument", None),
+        ("'invalid_named', bogus: 1", "invalid_named", "incomplete", None, None),
+        ("'private.foo'", "private.foo", "unresolved", None, None),
+        ("'cross_schema'", "cross_schema", "incomplete", "schema_not_observed", 2),
+    ]
     source = (
         "import 'package:supabase/supabase.dart';\n"
         "class LocalBus {}\n"
@@ -476,37 +472,23 @@ def test_graph_preserves_dart_rpc_uncertainty_without_claiming_links(tmp_path: P
         "final routineName = 'dynamic_name';\n"
         "final dynamicParams = <String, dynamic>{'extra': 1};\n"
         "Future<void> run() async {\n"
-        "  await client.rpc('linked', params: {'id': 1});\n"
-        "  await client.rpc('another');\n"
-        "  await client.rpc('missing');\n"
-        "  await client.rpc('ambiguous', params: {'id': 1});\n"
-        "  await client.rpc(routineName);\n"
-        "  await client.rpc('partial', params: {'id': 1, ...dynamicParams});\n"
-        "  await client.rpc('empty_key', params: {'': 1});\n"
-        "  await client.rpc('dropped');\n"
-        "  await client.rpc('invalid_extra', 'oops');\n"
-        "  await client.rpc('invalid_named', bogus: 1);\n"
-        "  await client.rpc('private.foo');\n"
-        "  await client.rpc('cross_schema');\n"
-        "  await LocalBus().rpc('linked');\n"
-        "}\n"
+        + "".join(f"  await client.rpc({arguments});\n" for arguments, *_ in cases)
+        + "  await LocalBus().rpc('linked');\n}\n"
     )
     _write_dart_package(repo, tmp_path / "pub-cache/supabase", source)
     migrations = repo / "supabase/migrations"
     migrations.mkdir(parents=True)
+    signatures = (
+        "public.linked(id bigint, note text DEFAULT '')", "public.another()",
+        "public.ambiguous(id bigint)", "public.ambiguous(id text)", "public.empty_key(id bigint)",
+        "public.dropped()", "public.invalid_extra()", "public.invalid_named()",
+        "private.foo()", "public.cross_schema()", "private.cross_schema()",
+    )
     (migrations / "20240101000000_functions.sql").write_text(
-        "CREATE FUNCTION public.linked(id bigint, note text DEFAULT '') RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n"
-        "CREATE FUNCTION public.another() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n"
-        "CREATE FUNCTION public.ambiguous(id bigint) RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n"
-        "CREATE FUNCTION public.ambiguous(id text) RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n"
-        "CREATE FUNCTION public.empty_key(id bigint) RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n"
-        "CREATE FUNCTION public.dropped() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n"
-        "CREATE FUNCTION public.invalid_extra() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n"
-        "CREATE FUNCTION public.invalid_named() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n"
-        "CREATE SCHEMA private;\n"
-        "CREATE FUNCTION private.foo() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n"
-        "CREATE FUNCTION public.cross_schema() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n"
-        "CREATE FUNCTION private.cross_schema() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n",
+        "CREATE SCHEMA private;\n" + "".join(
+            f"CREATE FUNCTION {signature} RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n"
+            for signature in signatures
+        ),
         encoding="utf-8",
     )
     (migrations / "20240201000000_active.sql").write_text(
@@ -515,60 +497,41 @@ def test_graph_preserves_dart_rpc_uncertainty_without_claiming_links(tmp_path: P
         "RETURNS void LANGUAGE sql AS $$ SELECT 2; $$;\n",
         encoding="utf-8",
     )
-    target = require_repo_target(tmp_path, repo_id="main")
 
-    first, problems, first_meta = materialize_graph(tmp_path, target=target)
+    snapshot, problems, meta = materialize_graph(tmp_path, target=require_repo_target(tmp_path, repo_id="main"))
 
-    assert first is not None
+    assert snapshot is not None
     assert not [problem for problem in problems if problem.severity == "error"]
-    assert first_meta["materialization"]["status"] in {"rebuilt", "updated"}
-    first_data = _snapshot_data(tmp_path)
-    assert first_data["completeness"]["capabilities"]["rpc_resolution"] == "partial"
-    rpc = _client_rpc(first_data)
-    assert len(rpc["source_facts"]) == 12
-    assert len(rpc["resolutions"]) == 12
-    assert {item["fact_id"] for item in rpc["source_facts"]} == {item["fact_id"] for item in rpc["resolutions"]}
-    facts_by_id = {item["fact_id"]: item for item in rpc["source_facts"]}
-    resolution_by_routine = {
-        facts_by_id[item["fact_id"]]["routine"].get("value", "<dynamic>"): item
-        for item in rpc["resolutions"]
+    assert meta["materialization"]["status"] in {"rebuilt", "updated"}
+    saved = _snapshot_data(tmp_path)
+    assert saved["completeness"]["capabilities"]["rpc_resolution"] == "partial"
+    rpc = _client_rpc(saved)
+    facts_by_id = {fact["fact_id"]: fact for fact in rpc["source_facts"]}
+    assert len(rpc["source_facts"]) == len(facts_by_id) == len(cases)
+    assert len(rpc["resolutions"]) == len(cases)
+    assert {resolution["fact_id"] for resolution in rpc["resolutions"]} == set(facts_by_id)
+    resolutions = {
+        facts_by_id[resolution["fact_id"]]["routine"].get("value", "<dynamic>"): resolution
+        for resolution in rpc["resolutions"]
     }
-    expected = {
-        "linked": ("incomplete", "schema_not_observed", 1),
-        "another": ("incomplete", "schema_not_observed", 1),
-        "missing": ("unresolved", None, None),
-        "ambiguous": ("incomplete", "schema_not_observed", 2),
-        "<dynamic>": ("incomplete", None, None),
-        "partial": ("incomplete", None, None),
-        "empty_key": ("unresolved", "parameter_contract_mismatch", None),
-        "dropped": ("unresolved", None, None),
-        "invalid_extra": ("incomplete", "unexpected_argument", None),
-        "invalid_named": ("incomplete", None, None),
-        "private.foo": ("unresolved", None, None),
-        "cross_schema": ("incomplete", "schema_not_observed", 2),
-    }
-    assert set(resolution_by_routine) == set(expected)
-    for routine, (outcome, reason, candidates) in expected.items():
-        observed = resolution_by_routine[routine]
+    assert set(resolutions) == {routine for _, routine, *_ in cases}
+    for _, routine, outcome, reason, candidate_count in cases:
+        observed = resolutions[routine]
         assert observed["outcome"] == outcome, routine
-        if reason:
+        if reason is not None:
             assert observed["reason_code"] == reason, routine
-        if candidates is not None:
-            assert len(observed["candidates"]) == candidates, routine
-
-    rpc_edges = [
-        edge
-        for edge in first_data["edges"]
-        if edge["kind"] == "USES_FILE"
-        and edge["from"].endswith("lib%2Fclient.dart")
+        if candidate_count is not None:
+            assert len(observed["candidates"]) == candidate_count, routine
+    assert not any(
+        edge["kind"] == "USES_FILE"
+        and edge["from"] == file_id("main", "lib/client.dart")
         and any(item["relation"] == "sql_rpc_dependency" for item in edge["facts"]["relations"])
-    ]
-    assert rpc_edges == []
+        for edge in saved["edges"]
+    )
 
-    result, query_problems = query_graph(first, file="lib/client.dart")
+    result, query_problems = query_graph(snapshot, file="lib/client.dart")
     assert query_problems == []
-    node = next(node for node in result["nodes"] if node["kind"] == "file" and node["identity"]["path"] == "lib/client.dart")
-    assert node["facts"]["rpc"]["resolutions"] == rpc["resolutions"]
+    assert _client_rpc(result)["resolutions"] == rpc["resolutions"]
 
 
 def test_graph_distinguishes_rpc_calls_on_the_same_source_line(tmp_path: Path, reuse_dart_analyzer) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -163,91 +164,149 @@ def test_handoff_replaces_only_its_section_and_preserves_task_bytes(tmp_path: Pa
     assert b"---\r\n## Handoff\r\n\r\nNew next step\r\n" in path.read_bytes()
 
 
-def test_resume_reuses_history_and_observes_manual_and_lifecycle_changes(tmp_path: Path, capsys, monkeypatch) -> None:
-    import hashlib
-    import os
-    from concurrent.futures import ThreadPoolExecutor
-
-    from tests.repoctl.workspace.test_check import run_json
+def _observe_task_index_reads(monkeypatch) -> list[Path]:
     from tools.repoctl import task_index
 
-    active = tmp_path / "docs/tasks"
+    parsed = []
+    load_task = task_index.load_task
+
+    def observe(path, *args, **kwargs):
+        parsed.append(path)
+        return load_task(path, *args, **kwargs)
+
+    monkeypatch.setattr(task_index, "load_task", observe)
+    return parsed
+
+
+def test_resume_reuses_large_history_and_observes_manual_edits(tmp_path: Path, capsys, monkeypatch) -> None:
+    from tests.repoctl.workspace.test_check import run_json, write_workspace
+    from tools.repoctl import task_index
+
+    write_workspace(tmp_path)
     archive = tmp_path / "docs/archive/tasks"
-    active.mkdir(parents=True)
-    archive.mkdir(parents=True)
+    current, _ = task_fixture(tmp_path, "Receipt reconciliation", repo_id="billing", start=True,
+                              body="## Handoff\nFollow the receipt watermark.")
 
-    def write(path, task_id, *, scope="billing", status="done", body=""):
+    def write_task(path, task_id, *, scope="billing", status="done", body=""):
         path.write_text(f"---\nid: {task_id}\ntitle: Archive {task_id}\nrepo_id: {scope}\nstatus: {status}\n---\n{body}")
-        return path
 
-    current = write(active / "Current request.md", "current", status="doing", body="## Handoff\nFollow the receipt watermark.")
-    current.write_text(current.read_text().replace("Archive current", "Receipt reconciliation"))
-    prior = write(active / "Team decision.md", "older", body="## Decisions\nKeep the receipt.\n## Result\nPast outcome.")
-    write(archive / "Foreign product.md", "foreign", scope="payments", body="## Decisions\nReceipt from another product.")
-    write(archive / "Canceled.md", "cancel", status="canceled", body="## Result\nOld receipt.")
-    pending = write(active / "Finish this.md", "pending", status="todo")
+    prior = tmp_path / "docs/tasks/Team decision.md"
+    write_task(prior, "older", body="## Decisions\nKeep the receipt.\n## Result\nPast outcome.")
+    write_task(archive / "Foreign product.md", "foreign", scope="payments", body="## Decisions\nReceipt from another product.")
+    write_task(archive / "Canceled.md", "cancel", status="canceled", body="## Result\nOld receipt.")
     for number in range(3000):
-        write(archive / f"Handwritten record {number}.md", f"history-{number}")
+        write_task(archive / f"Handwritten record {number}.md", f"history-{number}")
 
     def resume():
-        code, payload = run_json(tmp_path, capsys, "task", "resume", "current")
-        assert code == 0
+        code, payload = run_json(tmp_path, capsys, "task", "resume", current)
+        assert code == 0, payload
         assert payload["data"]["knowledge"]["records"] == []
         return payload["data"]["related_tasks"]["records"]
 
     found = resume()
-    assert [(task["id"], task["decisions"], task["result"]) for task in found] == [("older", "Keep the receipt.", "Past outcome.")]
-    cache = tmp_path / task_index.INDEX_PATH
-    assert cache.is_file()
-    original_load = task_index.load_task
-    parsed = []
+    assert [(task["id"], task["decisions"], task["result"]) for task in found] == [
+        ("older", "Keep the receipt.", "Past outcome.")
+    ]
+    assert (tmp_path / task_index.INDEX_PATH).is_file()
+    parsed = _observe_task_index_reads(monkeypatch)
+    assert resume() == found
+    assert parsed == []
 
-    def observe(path, *args, **kwargs):
-        parsed.append(path)
-        return original_load(path, *args, **kwargs)
-
-    monkeypatch.setattr(task_index, "load_task", observe)
-    assert resume() == found and parsed == []
     stamp = prior.stat()
     prior.write_text(prior.read_text().replace("Past outcome.", "Newer result."))
     os.utime(prior, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-    assert resume()[0]["result"] == "Newer result." and parsed == [prior]
+    assert resume()[0]["result"] == "Newer result."
+    assert parsed == [prior]
 
     moved = prior.rename(archive / "Decision (moved).md")
     assert resume()[0]["path"] == "docs/archive/tasks/Decision (moved).md"
     moved.unlink()
     assert resume() == []
-    parsed.clear()
-    assert run_json(tmp_path, capsys, "task", "finish", "pending", "--summary", "Receipt is saved")[0] == 0
-    cached = task_index._read_cache(cache)
-    assert cached[pending.relative_to(tmp_path).as_posix()]["summary"]["task"]["status"] == "done"
-    assert parsed == [pending]
-    assert resume()[0]["result"] == "Receipt is saved"
-    assert parsed == [pending]
 
-    corrupt = '{"docs/tasks/Finish this.md":[]}'
-    malformed = hashlib.sha256(corrupt.encode()).hexdigest() + "\n" + corrupt
+
+def test_finishing_a_task_refreshes_its_cached_history_entry(tmp_path: Path, capsys, monkeypatch) -> None:
+    from tests.repoctl.workspace.test_check import run_json
+
+    current, _ = task_fixture(tmp_path, "Receipt reconciliation", repo_id="billing", start=True)
+    pending, pending_path = task_fixture(tmp_path, "Finish this", repo_id="billing")
+    code, payload = run_json(tmp_path, capsys, "task", "resume", current)
+    assert code == 0 and payload["data"]["related_tasks"]["records"] == []
+    parsed = _observe_task_index_reads(monkeypatch)
+
+    assert run_json(tmp_path, capsys, "task", "finish", pending, "--summary", "Receipt is saved")[0] == 0
+    assert parsed == [pending_path]
+    parsed.clear()
+
+    code, payload = run_json(tmp_path, capsys, "task", "resume", current)
+    assert code == 0
+    assert [(row["id"], row["status"], row["result"]) for row in payload["data"]["related_tasks"]["records"]] == [
+        (pending, "done", "Receipt is saved")
+    ]
+    assert parsed == []
+
+
+def test_concurrent_task_index_loads_rebuild_a_malformed_cache(tmp_path: Path) -> None:
+    import hashlib
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tools.repoctl import task_index
+
+    task_id, path = task_fixture(tmp_path)
+    cache = tmp_path / task_index.INDEX_PATH
+    cache.parent.mkdir(parents=True)
+    invalid_entry = json.dumps({path.relative_to(tmp_path).as_posix(): []})
+    malformed = hashlib.sha256(invalid_entry.encode()).hexdigest() + "\n" + invalid_entry
     cache.write_text(malformed)
-    memory = task_index.load_task_index(tmp_path, persist=False)
+
+    in_memory = task_index.load_task_index(tmp_path, persist=False)
     assert cache.read_text() == malformed
-    assert pending in memory.identities
+    assert in_memory.identities == {path: [task_id]}
+    assert len(in_memory.tasks) == 1
+
     with ThreadPoolExecutor(max_workers=2) as workers:
-        one, two = workers.map(task_index.load_task_index, (tmp_path, tmp_path))
-    assert one == two and len(one.tasks) == 3004
-    if hasattr(os, "mkfifo"):
-        cache.unlink()
-        os.mkfifo(cache)
-    assert resume()[0]["path"] == pending.relative_to(tmp_path).as_posix()
+        first, second = workers.map(task_index.load_task_index, (tmp_path, tmp_path))
+    assert first == second == in_memory
+    assert cache.read_text() != malformed
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO creation requires os.mkfifo")
+def test_resume_replaces_a_fifo_task_index_without_blocking(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from tools.repoctl import task_index
+
+    current, _ = task_fixture(tmp_path, "Receipt reconciliation", repo_id="billing", start=True)
+    pending, path = task_fixture(tmp_path, "Finish this", repo_id="billing")
+    publish_fixture(tmp_path, prepare_task_finish(tmp_path, pending, summary="Receipt is saved"))
+    cache = tmp_path / task_index.INDEX_PATH
+    cache.parent.mkdir(parents=True)
+    os.mkfifo(cache)
+
+    result = subprocess.run(
+        [sys.executable, "-m", "tools.repoctl", "--workspace-root", str(tmp_path), "task", "resume", current, "--json"],
+        cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True, timeout=15, check=True,
+    )
+    records = json.loads(result.stdout)["data"]["related_tasks"]["records"]
+    assert [row["path"] for row in records] == [path.relative_to(tmp_path).as_posix()]
     assert cache.is_file()
 
-    def state_unavailable(*args):
-        raise OSError("Task index write failed")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(task_index, "atomic_write", state_unavailable)
-        assert run_json(tmp_path, capsys, "task", "handoff", "current", "--body", "Review the receipt")[0] == 0
-    assert task_handoff_body(resolve_task(tmp_path, "current")) == "Review the receipt"
-    assert current.is_file()
+def test_handoff_write_survives_task_index_write_failure(tmp_path: Path, capsys, monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    from tests.repoctl.workspace.test_check import run_json
+    from tools.repoctl import task_index
+
+    current, path = task_fixture(tmp_path, "Receipt reconciliation", start=True, body="## Handoff\nFollow the receipt.")
+    task_index.load_task_index(tmp_path)
+    write = Mock(side_effect=OSError("Task index write failed"))
+    monkeypatch.setattr(task_index, "atomic_write", write)
+
+    assert run_json(tmp_path, capsys, "task", "handoff", current, "--body", "Review the receipt")[0] == 0
+    write.assert_called_once()
+    assert task_handoff_body(resolve_task(tmp_path, current)) == "Review the receipt"
+    assert path.is_file()
 
 
 def test_parent_and_children_have_independent_status(tmp_path: Path) -> None:
