@@ -8,116 +8,113 @@ import pytest
 
 from tests.repoctl.graph.test_graph_build import _materialize
 from tools.repoctl.cli import main
+from tools.repoctl.graph_model import file_id
 from tests.repoctl.repository.test_repositories import init_repo
-from tests.repoctl.workspace.test_check import write_workspace
+from tests.repoctl.workspace.test_check import run_json, write_workspace
 
-def test_graph_resolves_structured_file_relations_from_explicit_syntax(tmp_path: Path, monkeypatch, capsys) -> None:
+
+def _write_sources(repo: Path, sources: dict[str, str]) -> None:
+    for name, source in sources.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(source.encode("utf-8"))
+
+
+def _assert_structured_edges(root: Path, expected: set[tuple[str, str, str]]) -> None:
+    snapshot = json.loads((root / ".repoctl-state/graph/main/snapshot.json").read_text(encoding="utf-8"))
+    edges = [edge for edge in snapshot["edges"] if edge["kind"] == "USES_FILE"]
+    assert all(edge["source"] == "structured_file_relations" for edge in edges)
+    assert all(edge["facts"]["evidence_type"] == "structured_file_relation" for edge in edges)
+    assert {
+        (file_id("main", origin), file_id("main", target), relation)
+        for origin, target, relation in expected
+    } <= {
+        (edge["from"], edge["to"], evidence["relation"])
+        for edge in edges
+        for evidence in edge["facts"]["relations"]
+    }
+
+
+def test_graph_resolves_file_relations_across_deployment_files(tmp_path: Path) -> None:
     write_workspace(tmp_path)
     repo = tmp_path / "repos"
     init_repo(repo)
+    workflow = ".github/workflows/release.yml"
+    action = ".github/actions/setup/action.yml"
+    _write_sources(repo, {
+        "scripts/start.sh": "#!/bin/sh\n",
+        "scripts/common.sh": "#!/bin/sh\n",
+        "scripts/deploy.sh": "#!/bin/sh\nsource ./scripts/common.sh\n",
+        "package.json": '{"name":"structured-fixture"}\n',
+        ".env": "APP_ENV=test\n",
+        "Dockerfile": "FROM alpine:3.21\nCOPY package.json /app/package.json\nCOPY scripts/start.sh /app/start.sh\n",
+        "compose.yml": "services:\n  api:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    env_file:\n      - .env\n",
+        action: "name: setup\nruns:\n  using: composite\n  steps: []\n",
+        workflow: (
+            "jobs:\n  release:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - uses: ./.github/actions/setup\n"
+            "      - run: |\n          docker build -f Dockerfile .\n          scripts/deploy.sh\n"
+        ),
+    })
 
-    (repo / "scripts").mkdir()
-    (repo / "scripts/start.sh").write_text("#!/bin/sh\n", encoding="utf-8")
-    (repo / "scripts/common.sh").write_text("#!/bin/sh\n", encoding="utf-8")
-    (repo / "scripts/deploy.sh").write_text("#!/bin/sh\nsource ./scripts/common.sh\n", encoding="utf-8")
-    (repo / "package.json").write_text('{"name":"structured-fixture"}\n', encoding="utf-8")
-    (repo / ".env").write_text("APP_ENV=test\n", encoding="utf-8")
-    (repo / "Dockerfile").write_text(
-        "FROM alpine:3.21\nCOPY package.json /app/package.json\nCOPY scripts/start.sh /app/start.sh\n",
-        encoding="utf-8",
-    )
-    (repo / "compose.yml").write_text(
-        "services:\n  api:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    env_file:\n      - .env\n",
-        encoding="utf-8",
-    )
-    action = repo / ".github/actions/setup/action.yml"
-    action.parent.mkdir(parents=True)
-    action.write_text("name: setup\nruns:\n  using: composite\n  steps: []\n", encoding="utf-8")
-    workflow = repo / ".github/workflows/release.yml"
-    workflow.parent.mkdir(parents=True)
-    workflow.write_text(
-        "jobs:\n  release:\n    runs-on: ubuntu-latest\n    steps:\n"
-        "      - uses: ./.github/actions/setup\n"
-        "      - run: |\n          docker build -f Dockerfile .\n          scripts/deploy.sh\n",
-        encoding="utf-8",
-    )
-
-    migrations = repo / "supabase/migrations"
-    migrations.mkdir(parents=True)
-    initial = migrations / "20240101000000_initial.sql"
-    initial.write_text(
-        "CREATE TABLE public.jobs (id bigint primary key);\n"
-        "CREATE FUNCTION public.claim_job() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n",
-        encoding="utf-8",
-    )
-    upgrade = migrations / "20240201000000_claim_job.sql"
-    upgrade.write_text(
-        "ALTER TABLE public.jobs ADD COLUMN status text;\n"
-        "CREATE OR REPLACE FUNCTION public.claim_job() RETURNS void LANGUAGE sql AS $$\n"
-        "  INSERT INTO public.jobs (id) VALUES (1);\n"
-        "$$;\n",
-        encoding="utf-8",
-    )
-    (repo / "supabase/seed.sql").write_text("INSERT INTO public.jobs (id) VALUES (2);\n", encoding="utf-8")
-    (repo / "src").mkdir()
-    (repo / "src/jobs.ts").write_text(
-        "import { createClient } from '@supabase/supabase-js';\n"
-        "const client = createClient(url, key);\n"
-        "const credential = /(?:api[_-]?key|secret)\\s*[:=]\\s*[\\\"']?[^\\s\\\"'`]{8,}/i;\n"
-        "if (url) /[\\\"'`]/.test(String(url));\n"
-        "const label = `${JSON.stringify(`claim-${String(url)}`)}`;\n"
-        "export const claim = () => client.rpc('claim_job');\n",
-        encoding="utf-8",
-    )
     _materialize(tmp_path)
-    monkeypatch.setenv("REPOCTL_WORKSPACE_ROOT", str(tmp_path))
 
-    expected_pairs = {
-        ("Dockerfile", "package.json"),
-        ("Dockerfile", "scripts/start.sh"),
-        ("compose.yml", "Dockerfile"),
-        ("compose.yml", ".env"),
-        (".github/workflows/release.yml", ".github/actions/setup/action.yml"),
-        (".github/workflows/release.yml", "Dockerfile"),
-        (".github/workflows/release.yml", "scripts/deploy.sh"),
-        ("scripts/deploy.sh", "scripts/common.sh"),
-        ("supabase/migrations/20240201000000_claim_job.sql", "supabase/migrations/20240101000000_initial.sql"),
-        ("supabase/seed.sql", "supabase/migrations/20240101000000_initial.sql"),
-        ("src/jobs.ts", "supabase/migrations/20240201000000_claim_job.sql"),
-    }
-    all_edges = {
-        (
-                unquote(edge["from"].removeprefix("repo:main:file:")),
-                unquote(edge["to"].removeprefix("repo:main:file:")),
-            ): edge
-        for edge in json.loads((tmp_path / ".repoctl-state/graph/main/snapshot.json").read_text(encoding="utf-8"))["edges"]
-        if edge["kind"] == "USES_FILE"
-    }
-    assert expected_pairs <= set(all_edges)
-    assert all(edge["source"] == "structured_file_relations" for edge in all_edges.values())
-    assert all(edge["facts"]["evidence_type"] == "structured_file_relation" for edge in all_edges.values())
-    assert {
-        item["relation"]
-        for edge in all_edges.values()
-        for item in edge["facts"]["relations"]
-    } >= {
-        "docker_copy_source",
-        "compose_dockerfile",
-        "compose_env_file",
-        "workflow_local_action",
-        "workflow_run_file",
-        "shell_source_file",
-        "sql_schema_dependency",
-        "sql_seed_dependency",
-        "sql_rpc_dependency",
-    }
-    assert main(["graph", "query", "--file", "supabase/seed.sql", "--json"]) == 0
-    compact = json.loads(capsys.readouterr().out)["data"]["result"]
-    path = next(item for item in compact["paths"] if item["edge"] == "USES_FILE")
-    assert path["source"]["assertion"] == "resolved"
-    assert path["source"]["provider"] == "structured_file_relations"
-    assert path["source"]["facts"]["evidence_type"] == "structured_file_relation"
-    assert path["to"]["path"] == "supabase/migrations/20240101000000_initial.sql"
+    _assert_structured_edges(tmp_path, {
+        ("Dockerfile", "package.json", "docker_copy_source"),
+        ("Dockerfile", "scripts/start.sh", "docker_copy_source"),
+        ("compose.yml", "Dockerfile", "compose_dockerfile"),
+        ("compose.yml", ".env", "compose_env_file"),
+        (workflow, action, "workflow_local_action"),
+        (workflow, "Dockerfile", "workflow_run_file"),
+        (workflow, "scripts/deploy.sh", "workflow_run_file"),
+        ("scripts/deploy.sh", "scripts/common.sh", "shell_source_file"),
+    })
+
+
+def test_graph_resolves_file_relations_across_sql_and_clients(tmp_path: Path, capsys) -> None:
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    initial = "supabase/migrations/20240101000000_initial.sql"
+    upgrade = "supabase/migrations/20240201000000_claim_job.sql"
+    seed = "supabase/seed.sql"
+    _write_sources(repo, {
+        initial: (
+            "CREATE TABLE public.jobs (id bigint primary key);\n"
+            "CREATE FUNCTION public.claim_job() RETURNS void LANGUAGE sql AS $$ SELECT 1; $$;\n"
+        ),
+        upgrade: (
+            "ALTER TABLE public.jobs ADD COLUMN status text;\n"
+            "CREATE OR REPLACE FUNCTION public.claim_job() RETURNS void LANGUAGE sql AS $$\n"
+            "  INSERT INTO public.jobs (id) VALUES (1);\n"
+            "$$;\n"
+        ),
+        seed: "INSERT INTO public.jobs (id) VALUES (2);\n",
+        "src/jobs.ts": (
+            "import { createClient } from '@supabase/supabase-js';\n"
+            "const client = createClient(url, key);\n"
+            "const credential = /(?:api[_-]?key|secret)\\s*[:=]\\s*[\\\"']?[^\\s\\\"'`]{8,}/i;\n"
+            "if (url) /[\\\"'`]/.test(String(url));\n"
+            "const label = `${JSON.stringify(`claim-${String(url)}`)}`;\n"
+            "export const claim = () => client.rpc('claim_job');\n"
+        ),
+    })
+    _materialize(tmp_path)
+
+    _assert_structured_edges(tmp_path, {
+        (upgrade, initial, "sql_schema_dependency"),
+        (seed, initial, "sql_seed_dependency"),
+        ("src/jobs.ts", upgrade, "sql_rpc_dependency"),
+    })
+    status, payload = run_json(tmp_path, capsys, "graph", "query", "--file", seed)
+    assert status == 0
+    paths = [path for path in payload["data"]["result"]["paths"] if path["edge"] == "USES_FILE"]
+    assert len(paths) == 1
+    assert paths[0]["to"]["path"] == initial
+    evidence = paths[0]["source"]
+    assert evidence["assertion"] == "resolved"
+    assert evidence["provider"] == "structured_file_relations"
+    assert evidence["facts"]["evidence_type"] == "structured_file_relation"
 
 
 def test_structured_rpc_analysis_skips_sources_without_supported_client_imports(tmp_path: Path) -> None:
@@ -1020,10 +1017,7 @@ def test_structured_relations_preserve_physical_source_lines(tmp_path: Path, cap
         sources[f".github/workflows/{name}.yml"] = workflow_header + run
     sources["continued.sh"] = "#!/bin/sh\necho ready; \\\npython3 tool.py\n"
     sources["quoted.sh"] = "#!/bin/sh\nprintf '%s' 'example; python3 phantom.py'\npython3 tool.py\n"
-    for name, text in sources.items():
-        path = repo / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(text.encode("utf-8"))
+    _write_sources(repo, sources)
     prefix = ["--workspace-root", str(tmp_path)]
     assert main([*prefix, "graph", "build", "--repo-id", "main", "--json"]) == 0
     build = json.loads(capsys.readouterr().out)["data"]
