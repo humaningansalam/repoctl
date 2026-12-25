@@ -4,7 +4,7 @@ repoctl manages Markdown Tasks, searches project source and stores authored Know
 
 ## Run from Git
 
-Install the 2.2 wheel with `pip install ./repoctl-2.2.0-py3-none-any.whl` to use the `repoctl` executable. The installed command and the Git launcher provide the same operations. Dart analysis requires the SDK and the locked analyzer packages described below.
+Install the 2.3 wheel with `pip install ./repoctl-2.3.0-py3-none-any.whl` to use the `repoctl` executable. The installed command and the Git launcher provide the same operations. Dart analysis requires the SDK and the locked analyzer packages described below.
 
 Use Python 3.11 or newer. For Tasks, Board, Knowledge and text search, install the core runtime in this checkout:
 
@@ -54,7 +54,9 @@ Creation supplies metadata and a title. Add `--body-file <PATH>` to use an exist
 
 `parent` and `depends_on` link related Tasks. Each Task has its own status. Repository, area and owner metadata can describe the work. `docs/BOARD.md` is an optional overview; `backlog` commands edit its deferred-work entries.
 
-`template sync --from <template> [--dry-run | --apply]` force-updates template-owned workspace documents from a template checkout whose `docs/template-contract.json` lists `owned_paths`. It previews by default and is idempotent. Task files, Knowledge records, and PRD body content are preserved. Task links and Task IDs in `docs/PRD.md`, `docs/specs/`, `docs/architecture/`, and `docs/adr/` are removed; active Task links are added to `docs/BOARD.md` and archived Task links move under non-normative `## Provenance`. `docs/BOARD.md` keeps its project content under the template header.
+`template sync --from <template> [--dry-run | --apply]` force-updates template-owned workspace documents from a template checkout whose `docs/template-contract.json` lists `owned_paths`. It previews by default and is idempotent. Task files, Knowledge records, and PRD body content are preserved. Task links and Task IDs in the workspace `docs/repoctl.json` `authority_paths` are removed; active Task links are added to `docs/BOARD.md` and archived Task links move under non-normative `## Provenance`. `docs/BOARD.md` keeps its project content under the template header.
+
+`docs/repoctl.json` may set `authority_paths` to an array of workspace-relative files or directories whose `.md` documents are durable authority. Directories are scanned recursively. When the key is absent, repoctl falls back to `docs/PRD.md`, `docs/specs`, `docs/architecture`, and `docs/adr`. Invalid entries (non-string, absolute, escaping the workspace, or missing) are reported as `authority_config_invalid` warnings; overlapping paths are deduplicated. `check` reports `authority_task_reference` warnings for Task links or IDs in those documents outside code fences and `## Provenance`, and `template sync` uses the same configured scope for authority-link migration.
 
 `task reopen <ID> --reason <text>` reopens a done or canceled Task as `doing`. Repeating `task start` while already doing is a no-op; repeating `task finish` with the same summary is a no-op. An unknown Task reference reports fuzzy candidates in the error message. `check` reports oversized Task documents and Handoffs as warnings without changing files. Handoff subheadings use `###`; a `##` heading in `--body` reports its line and suggests `###` or `--body-file`.
 
