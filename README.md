@@ -54,6 +54,8 @@ Creation supplies metadata and a title. Add `--body-file <PATH>` to use an exist
 
 `parent` and `depends_on` link related Tasks. Each Task has its own status. Repository, area and owner metadata can describe the work. `docs/BOARD.md` is an optional overview; `backlog` commands edit its deferred-work entries.
 
+`template sync --from <template> [--dry-run | --apply]` force-updates template-owned workspace documents from a template checkout whose `docs/template-contract.json` lists `owned_paths`. It previews by default and is idempotent. Task files, Knowledge records, and PRD body content are preserved. Task links and Task IDs in `docs/PRD.md`, `docs/specs/`, `docs/architecture/`, and `docs/adr/` are removed; active Task links are added to `docs/BOARD.md` and archived Task links move under non-normative `## Provenance`. `docs/BOARD.md` keeps its project content under the template header.
+
 `task reopen <ID> --reason <text>` reopens a done or canceled Task as `doing`. Repeating `task start` while already doing is a no-op; repeating `task finish` with the same summary is a no-op. An unknown Task reference reports fuzzy candidates in the error message. `check` reports oversized Task documents and Handoffs as warnings without changing files. Handoff subheadings use `###`; a `##` heading in `--body` reports its line and suggests `###` or `--body-file`.
 
 ## Repositories and source navigation

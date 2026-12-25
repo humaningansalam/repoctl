@@ -22,6 +22,10 @@ With `"debug_mode": true` in the workspace's `docs/repoctl.json`, commands that 
 
 `debug summary --json` reads the journal. It reports capture status, retained dates, counts by command and invalid entries. The journal rotates at 8 MiB. Set `REPOCTL_NO_JOURNAL=1` to suppress capture for an invocation while preserving workspace settings.
 
+## Template sync results
+
+`template sync --from <template>` returns `template` metadata (`path`, `schema`, `version`, `repoctl`), `dry_run`, `changed_count`, `unchanged_count`, `changes` (`path`, `action`, `bytes`) and `migrated` (`active_task_links`, `archived_task_links`). Dry-run is the default; `--apply` writes the listed files.
+
 ## Context results
 
 `context` returns the selected active Task identity, `handoff`, `next_action`, relevant `knowledge` (including `stale_records`), `related_tasks`, `graph` (repository, compact `freshness`, materialization and `pointers` with file:line and optional component IDs), `backlog` and `budget`. `graph context` returns the same compact graph block for a Task reference or text query. Pointers omit source snippets.

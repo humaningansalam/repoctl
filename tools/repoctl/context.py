@@ -21,7 +21,7 @@ from .source_search import search_sources
 from .task_index import load_task_index, related_tasks
 from .tasks import OPEN_STATUSES, Task, load_tasks, resolve_task, task_handoff_body, task_size_warnings
 
-AUTHORITY_TASK_ID = re.compile(r"\bT-[A-Za-z0-9][A-Za-z0-9-]*\b")
+AUTHORITY_TASK_ID = re.compile(r"\bT-(?:\d{14}Z(?:-[A-Za-z0-9]+)?|[A-Za-z][A-Za-z0-9-]*)\b")
 AUTHORITY_TASK_LINK = re.compile(r"\]\([^)]*tasks/[^)]*\)")
 H2 = re.compile(r"^##\s+(.+?)\s*$")
 PATH_TOKEN = re.compile(r"(?<![\w/.-])(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9]+")

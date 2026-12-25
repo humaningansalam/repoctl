@@ -117,6 +117,18 @@ def cmd_check(args: argparse.Namespace) -> int:
                  text=f"Checked {len(tasks)} Task documents.")
 
 
+def cmd_template_sync(args: argparse.Namespace) -> int:
+    from .template_sync import render_sync_text, sync_template
+    root = _root(args)
+    apply = bool(args.apply)
+    if apply:
+        with repoctl_lock(root):
+            data, warnings = sync_template(root, source=Path(args.template_source), apply=True)
+    else:
+        data, warnings = sync_template(root, source=Path(args.template_source), apply=False)
+    return _emit(args, data, warnings=warnings, text=render_sync_text(data))
+
+
 def cmd_repo(args: argparse.Namespace) -> int:
     from .repositories import adopt_repositories, repo_check_problems, repo_layout, require_repo_target
     root = _root(args)
@@ -774,6 +786,13 @@ def build_parser() -> argparse.ArgumentParser:
     scope(graph_context_command, workspace=False)
     graph_context_command.add_argument("query", help="Task ID/path or search text")
     graph_context_command.add_argument("--budget", type=_positive_int, default=800, help="approximate token budget for pointers")
+
+    template = group("template", "Update template-owned workspace documents.")
+    sync = command(template, "sync", "template.sync", cmd_template_sync,
+                   "Force-update template-owned documents and migrate authority Task links.")
+    sync.add_argument("--from", dest="template_source", required=True, help="template checkout directory")
+    sync.add_argument("--dry-run", action="store_true", help="preview changes without writing (default)")
+    sync.add_argument("--apply", action="store_true", help="write the previewed changes")
 
     knowledge = group("knowledge", "Store and query reusable claims with source citations.")
     for name in ("add", "show", "query", "check", "status", "stale", "verify", "replace", "deprecate"):
