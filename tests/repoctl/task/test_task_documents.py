@@ -540,27 +540,26 @@ def test_edit_preparation_keeps_selected_source_and_publish_rejects_concurrent_c
     assert not (tmp_path / "docs/archive/tasks" / path.name).exists()
 
 
-def test_v1_workspace_protects_tasks_and_omits_unfilled_forms(tmp_path: Path, capsys) -> None:
+def test_template_contract_metadata_does_not_special_case_task_forms(tmp_path: Path, capsys) -> None:
     from tests.repoctl.task_lifecycle_helpers import add_task, task_text
     from tools.repoctl.cli import main
 
-    forms = [add_task(tmp_path, name, task_text("T-YYYYMMDDHHMMSSZ"))
-             for name in ("TEMPLATE.md", "PARENT_TEMPLATE.md")]
+    first = add_task(tmp_path, "TEMPLATE.md", task_text("T-template"))
+    second = add_task(tmp_path, "PARENT_TEMPLATE.md", task_text("T-parent", body="## Handoff\nContinue here.\n"))
     marker = tmp_path / "docs/template-contract.json"
-    marker.write_text(json.dumps({"schema": "agent-handoff-template.document-contract", "version": "1.0.0"}))
-    assert load_tasks(tmp_path) == []
-    forms[1].write_text(task_text("authored-parent", body="## Handoff\nContinue here.\n"))
+    marker.write_text(json.dumps({
+        "schema": "agent-handoff-template.contract",
+        "version": "2.2.0",
+        "repoctl": ">=2.2.0,<3.0.0",
+    }))
+    assert {task.id for task in load_tasks(tmp_path)} == {"T-template", "T-parent"}
+    assert resolve_task(tmp_path, "T-template").path == first
+    assert resolve_task(tmp_path, "T-parent").path == second
     argv = ["--workspace-root", str(tmp_path), "task"]
-    assert main([*argv, "resume", "--json"]) == 0
+    assert main([*argv, "resume", "T-parent", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["data"]["handoff"] == "Continue here."
-    assert main([*argv, "show", "TEMPLATE.md", "--json"]) == 2
-    assert json.loads(capsys.readouterr().out)["problems"][0]["code"] == "task_template_placeholder"
-    before = {path.name: path.read_bytes() for path in forms}
-    for command in (["create", "New Task"], ["finish", "authored-parent"]):
-        assert main([*argv, *command, "--json"]) == 2
-        error = json.loads(capsys.readouterr().out)["problems"][0]
-        assert (error["code"], error["path"]) == ("legacy_task_lifecycle", "docs/template-contract.json")
-    assert {path.name: path.read_bytes() for path in forms[0].parent.glob("*.md")} == before
+    assert main([*argv, "finish", "T-parent", "--json"]) == 0
+    assert main([*argv, "create", "New Task", "--json"]) == 0
 
 
 def test_task_edits_use_document_as_authority(tmp_path: Path) -> None:

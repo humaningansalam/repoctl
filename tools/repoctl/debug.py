@@ -18,7 +18,42 @@ MAX_BYTES = 8 * 1024 * 1024
 MAX_REFS = 32
 SCHEMA = "repoctl.debug.event"
 _OBSERVED_OPTIONS = {"--workspace-root", "--workspace", "--repo-id", "--json", "--full", "--limit",
-                     "--file", "--in-file", "--symbol", "--route", "--section", "--summary", "--changed"}
+                     "--file", "--in-file", "--symbol", "--route", "--section", "--summary", "--changed",
+                     "--session-id", "--trigger", "--variant", "--budget"}
+_OPPORTUNITY_COMMANDS = {"task.resume", "task.start", "task.finish", "context", "graph.context"}
+
+
+def _returned_count(command: str, data: Any) -> int:
+    if not isinstance(data, dict):
+        return 0
+    if command == "task.list" and isinstance(data.get("tasks"), list):
+        return len(data["tasks"])
+    if command == "task.resume":
+        if isinstance(data.get("task"), dict):
+            return 1
+        if isinstance(data.get("candidates"), list):
+            return len(data["candidates"])
+    if command == "knowledge.query" and isinstance(data.get("results"), list):
+        return len(data["results"])
+    if command == "graph.search" and isinstance(data.get("results"), list):
+        return len(data["results"])
+    if command == "context" and isinstance(data.get("knowledge"), dict):
+        return len(data["knowledge"].get("records") or []) + len((data.get("graph") or {}).get("pointers") or [])
+    for key in ("tasks", "results", "records", "items", "candidates", "files", "entries",
+                "matches", "nodes", "edges", "pointers", "references"):
+        value = data.get(key)
+        if isinstance(value, list):
+            return len(value)
+    for key in ("task", "record", "item", "repository", "summary"):
+        if isinstance(data.get(key), dict):
+            return 1
+    return 0
+
+
+def _opportunity(command: str, argv: list[str]) -> bool:
+    if command in _OPPORTUNITY_COMMANDS:
+        return True
+    return command == "task.create" and "--start" in argv
 
 
 def _enabled(root: Path) -> bool:
@@ -82,7 +117,10 @@ def _result(command: str, data: dict[str, Any]) -> dict[str, Any] | None:
             "references": [{"path": value} for value in refs[:MAX_REFS]]}
 
 
-def record_command(root: Path, payload: dict, *, exit_code: int, duration_ms: int, argv: list[str]) -> None:
+def record_command(
+    root: Path, payload: dict, *, exit_code: int, duration_ms: int, argv: list[str],
+    output_bytes: int = 0, session_id: str = "", trigger: str = "", variant: str = "",
+) -> None:
     if os.environ.get("REPOCTL_NO_JOURNAL") == "1" or not _enabled(root):
         return
     command, data = payload["command"], payload["data"]
@@ -96,6 +134,12 @@ def record_command(root: Path, payload: dict, *, exit_code: int, duration_ms: in
     event = {
         "schema": SCHEMA, "schema_version": 2, "timestamp": started.isoformat(),
         "command": command, "duration_ms": duration_ms,
+        "session_id": str(session_id)[:128],
+        "trigger": (str(trigger) or "cli")[:32],
+        "variant": (str(variant) or "default")[:64],
+        "opportunity": _opportunity(command, argv),
+        "output_bytes": max(0, int(output_bytes)),
+        "returned_count": _returned_count(command, data),
         "request": {"argument_count": len(argv),
                     "option_names": sorted(_OBSERVED_OPTIONS.intersection(arg.partition("=")[0] for arg in argv))},
         "target": target,

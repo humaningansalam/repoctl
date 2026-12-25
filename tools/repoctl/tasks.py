@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import unicodedata
@@ -20,6 +21,8 @@ from .markdown import (
 OPEN_STATUSES = {"todo", "doing", "blocked"}
 CLOSED_STATUSES = {"done", "canceled"}
 TASK_STATUSES = OPEN_STATUSES | CLOSED_STATUSES
+HANDOFF_WARN_BYTES = 8 * 1024
+TASK_WARN_BYTES = 16 * 1024
 
 
 @dataclass(frozen=True)
@@ -79,25 +82,6 @@ def _contained_path(root: Path, path: Path) -> None:
         raise RepoctlError("Task files cannot be symlinks", code="invalid_task_path", path=str(path))
 
 
-def _legacy_metadata(path: Path) -> dict[str, Any]:
-    try:
-        data = json.loads(_read_text(path))
-    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _declares_v1_contract(root: Path) -> bool:
-    contract = _legacy_metadata(root / "docs/template-contract.json")
-    return (contract.get("schema") == "agent-handoff-template.document-contract"
-            and re.fullmatch(r"1\.[0-9]+\.[0-9]+", str(contract.get("version"))) is not None)
-
-
-def _v1_task_form(root: Path, path: Path, task_id: str) -> bool:
-    return (task_id == "T-YYYYMMDDHHMMSSZ" and path.parent == root / "docs/tasks"
-            and path.name in {"TEMPLATE.md", "PARENT_TEMPLATE.md"} and _declares_v1_contract(root))
-
-
 def load_task(path: Path, root: Path, *, require_id: bool = True) -> Task:
     _contained_path(root, path)
     text = _read_text(path)
@@ -107,8 +91,6 @@ def load_task(path: Path, root: Path, *, require_id: bool = True) -> Task:
     except RepoctlError as exc:
         raise RepoctlError(str(exc), code=exc.code, path=relative) from exc
     task = Task(path, relative, fields, body, source_text=text)
-    if require_id and _v1_task_form(root, path, task.id):
-        raise RepoctlError("This is an unfilled v1 Task form", code="task_template_placeholder", path=relative)
     if require_id and not task.id:
         raise RepoctlError("Task has no id", code="missing_task_id", path=relative)
     return task
@@ -134,7 +116,7 @@ def load_tasks(root: Path, *, problems: list[Problem] | None = None) -> list[Tas
                     raise
                 problems.append(Problem.from_error(error, path=path.relative_to(root).as_posix()))
                 continue
-            if (task.id or path.name.startswith("T-")) and not _v1_task_form(root, path, task.id):
+            if task.id or path.name.startswith("T-"):
                 tasks.append(task)
     return tasks
 
@@ -157,6 +139,34 @@ def _read_task_ids(path: Path, root: Path) -> set[str]:
                 if identity := str(fields.get("id") or ""):
                     identities.add(identity)
     return identities
+
+
+def _task_not_found_message(root: Path, raw: str) -> str:
+    choices: dict[str, str] = {}
+    active: list[str] = []
+    for folder in task_folders(root):
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.glob("*.md")):
+            try:
+                task = load_task(path, root, require_id=False)
+            except (RepoctlError, OSError, UnicodeError):
+                continue
+            identity = task.id or path.stem
+            label = f"{identity} ({task.title})" if task.title else identity
+            for value in (identity, path.name, path.stem, task.title):
+                if value:
+                    choices.setdefault(value.casefold(), label)
+            if task.status in OPEN_STATUSES and len(active) < 5:
+                active.append(label)
+    close = difflib.get_close_matches(raw.casefold(), list(choices), n=3, cutoff=0.35)
+    suggestions = list(dict.fromkeys(choices[item] for item in close))
+    message = f"Task not found: {raw}"
+    if suggestions:
+        message += "; candidates: " + ", ".join(suggestions)
+    elif active:
+        message += "; active Tasks: " + ", ".join(active)
+    return message
 
 
 def resolve_task(root: Path, task_id: str, *, identities: dict[Path, list[str]] | None = None) -> Task:
@@ -190,7 +200,7 @@ def resolve_task(root: Path, task_id: str, *, identities: dict[Path, list[str]] 
                 continue
         else:
             path_ids = identities[path]
-        if raw in path_ids and not _v1_task_form(root, path, raw):
+        if raw in path_ids:
             id_matches.add(path)
     if len(id_matches) > 1:
         raise RepoctlError(f"Task id is ambiguous: {raw}", code="duplicate_task_id")
@@ -198,7 +208,7 @@ def resolve_task(root: Path, task_id: str, *, identities: dict[Path, list[str]] 
     if not matches:
         if is_document_path:
             raise RepoctlError("Task path is outside Task directories", code="invalid_task_path", path=reference)
-        raise RepoctlError(f"Task not found: {raw}", code="task_not_found")
+        raise RepoctlError(_task_not_found_message(root, raw), code="task_not_found")
     if len(matches) > 1:
         choices = ", ".join(sorted(path.relative_to(root).as_posix() for path in matches))
         raise RepoctlError(f"Ambiguous Task reference {raw!r}; use a document path: {choices}", code="ambiguous_task_reference")
@@ -218,11 +228,6 @@ class TaskEdit:
 
 
 def apply_task_edit(root: Path, edit: TaskEdit) -> None:
-    if _declares_v1_contract(root):
-        raise RepoctlError(
-            "This workspace declares the v1 Task contract. Follow its Task instructions for changes.",
-            code="legacy_task_lifecycle", path="docs/template-contract.json",
-        )
     path = root / edit.path
     _contained_path(root, path)
     publish_text(path, edit.text, original_text=edit.original_text,
@@ -277,13 +282,19 @@ def prepare_task_create(
     )
 
 
-def _open_task(root: Path, task_id: str) -> Task:
-    task = resolve_task(root, task_id)
+def _require_open(task: Task) -> Task:
     if task.status not in TASK_STATUSES:
         raise RepoctlError(f"Unknown Task status: {task.status}", code="invalid_task_status", path=task.rel_path)
     if task.status in CLOSED_STATUSES:
-        raise RepoctlError("Task is already closed", code="task_not_live", path=task.rel_path)
+        raise RepoctlError(
+            f"Task is already closed: {task.id}; reopen with repoctl task reopen {task.id} --reason \"...\"",
+            code="task_not_live", path=task.rel_path,
+        )
     return task
+
+
+def _open_task(root: Path, task_id: str) -> Task:
+    return _require_open(resolve_task(root, task_id))
 
 
 def _prepare_status_change(task: Task, status: str, *, note: str = "") -> TaskEdit:
@@ -308,8 +319,14 @@ def prepare_task_handoff(root: Path, task_id: str, message: str) -> tuple[TaskEd
     task = _open_task(root, task_id)
     if not message.strip():
         raise RepoctlError("A Handoff needs a next step or current state", code="empty_handoff")
-    if section_ranges(message):
-        raise RepoctlError("Handoff cannot introduce a Task section", code="invalid_handoff", path=task.rel_path)
+    introduced = section_ranges(message)
+    if introduced:
+        first = introduced[0]
+        line = message[:first.start].count("\n") + 1
+        raise RepoctlError(
+            f"Handoff cannot introduce a Task section at line {line}: {first.heading}; use ### subheadings or --body-file",
+            code="invalid_handoff", path=task.rel_path,
+        )
     body = task.body
     sections = section_ranges(body)
     matches = [section for section in sections if section.heading == "## Handoff"]
@@ -336,11 +353,42 @@ def prepare_task_handoff(root: Path, task_id: str, message: str) -> tuple[TaskEd
 
 
 def prepare_task_start(root: Path, task_id: str) -> TaskEdit:
-    return _prepare_status_change(_open_task(root, task_id), "doing")
+    task = resolve_task(root, task_id)
+    if task.status == "doing":
+        return TaskEdit(task.id, task.rel_path, task.source_text, task.source_text)
+    return _prepare_status_change(_require_open(task), "doing")
 
 
 def prepare_task_finish(root: Path, task_id: str, *, summary: str = "") -> TaskEdit:
-    return _prepare_status_change(_open_task(root, task_id), "done", note=summary)
+    task = resolve_task(root, task_id)
+    if task.status == "done":
+        message = summary.strip("\r\n")
+        if not message:
+            return TaskEdit(task.id, task.rel_path, task.source_text, task.source_text)
+        try:
+            current = section_body(task.body, "Result")
+        except RepoctlError:
+            current = None
+        expected = plain_text_block(message)
+        if current is not None and current.replace("\r\n", "\n") == expected.replace("\r\n", "\n"):
+            return TaskEdit(task.id, task.rel_path, task.source_text, task.source_text)
+        raise RepoctlError(
+            f"Task is already done: {task.id}; reopen with repoctl task reopen {task.id} --reason \"...\" before changing the Result",
+            code="task_not_live", path=task.rel_path,
+        )
+    return _prepare_status_change(_require_open(task), "done", note=summary)
+
+
+def prepare_task_reopen(root: Path, task_id: str, *, reason: str = "") -> TaskEdit:
+    task = resolve_task(root, task_id)
+    if task.status not in CLOSED_STATUSES:
+        return TaskEdit(task.id, task.rel_path, task.source_text, task.source_text)
+    if not reason.strip():
+        raise RepoctlError("Reopen requires a reason", code="empty_reason")
+    text = replace_frontmatter_line(task.source_text, "status", "doing")
+    text = replace_frontmatter_line(text, "completed_at", None)
+    text = _record_lifecycle_note(text, reason, status="doing")
+    return TaskEdit(task.id, task.rel_path, text, task.source_text)
 
 
 def prepare_task_cancel(root: Path, task_id: str, *, reason: str = "") -> TaskEdit:
@@ -378,6 +426,30 @@ def task_handoff_body(task: Task) -> str | None:
         if exc.code == "missing_section":
             return None
         raise
+
+
+def task_size_warnings(task: Task) -> list[Problem]:
+    warnings: list[Problem] = []
+    task_bytes = len(task.source_text.encode("utf-8"))
+    if task_bytes > TASK_WARN_BYTES:
+        warnings.append(Problem(
+            "warning", "task_large",
+            f"Task document is {task_bytes} bytes; move long evidence to docs/evidence/ and link it",
+            task.rel_path,
+        ))
+    try:
+        handoff = task_handoff_body(task)
+    except RepoctlError:
+        handoff = None
+    if handoff:
+        handoff_bytes = len(handoff.encode("utf-8"))
+        if handoff_bytes > HANDOFF_WARN_BYTES:
+            warnings.append(Problem(
+                "warning", "handoff_large",
+                f"Handoff is {handoff_bytes} bytes; keep it concise and link evidence",
+                task.rel_path,
+            ))
+    return warnings
 
 
 def validate_tasks(tasks: list[Task]) -> list[Problem]:

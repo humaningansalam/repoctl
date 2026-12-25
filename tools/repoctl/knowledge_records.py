@@ -73,7 +73,10 @@ def _read_note(relative: str, content: bytes) -> dict[str, Any] | None:
     if not any(line.strip() and not line.lstrip().startswith("#") for line in prose.splitlines()):
         return None
     metadata = {
-        key: fields[key] for key in ("repo_id", "kind", "reason", "author", "status", "source_refs", "applies_to", "replaces", "from_task")
+        key: fields[key] for key in (
+            "repo_id", "kind", "reason", "author", "status", "source_refs", "applies_to", "replaces", "from_task",
+            "verified_at", "deprecated_at", "deprecated_reason", "superseded_by", "superseded_at",
+        )
         if key in fields
     }
     if isinstance(metadata.get("applies_to"), list):
@@ -90,7 +93,8 @@ def _validate_record(record: dict[str, Any]) -> None:
         raise ValueError("record must have a text ID")
     if not isinstance(record.get("claim"), str) or not record["claim"].strip():
         raise ValueError("record has no claim")
-    for field in ("repo_id", "kind", "reason", "author", "recorded_at"):
+    for field in ("repo_id", "kind", "reason", "author", "recorded_at", "verified_at",
+                  "deprecated_at", "deprecated_reason", "superseded_by", "superseded_at"):
         if field in record and not isinstance(record[field], str):
             raise ValueError(f"record {field} must be text")
     refs = record.get("source_refs", [])
@@ -174,6 +178,27 @@ def _superseded_ids(records: list[dict[str, Any]]) -> set[str]:
     }
 
 
+def _deprecated_ids(records: list[dict[str, Any]]) -> set[str]:
+    return {record["id"] for record in records if str(record.get("status") or "").casefold() == "deprecated"}
+
+
+def _record_status(record: dict[str, Any], superseded: set[str], deprecated: set[str] | None = None) -> str:
+    if str(record.get("status") or "").casefold() == "deprecated" or (deprecated and record["id"] in deprecated):
+        return "deprecated"
+    if record["id"] in superseded:
+        return "superseded"
+    return "active"
+
+
+def _write_record(root: Path, record: dict[str, Any]) -> bool:
+    path = root / record["_path"]
+    if path.suffix != ".json":
+        return False
+    public = {key: value for key, value in record.items() if not key.startswith("_")}
+    atomic_write(path, json.dumps(public, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    return True
+
+
 def add_knowledge_record(
     root: Path,
     *,
@@ -187,6 +212,7 @@ def add_knowledge_record(
     author: str = "",
     from_task: Task | None = None,
     section: str = "Knowledge",
+    dry_run: bool = False,
 ) -> tuple[dict[str, Any], list[Problem], list[Problem]]:
     """Save an explicit claim and any references supplied by its author."""
     problems: list[Problem] = []
@@ -260,7 +286,10 @@ def add_knowledge_record(
             continue
         if _record_for_comparison(saved) == _record_for_comparison(record):
             public = {key: value for key, value in saved.items() if not key.startswith("_")}
-            return {"record": public, "record_path": saved["_path"]}, [], []
+            result = {"record": public, "record_path": saved["_path"]}
+            if dry_run:
+                result["dry_run"] = True
+            return result, [], []
     known = {saved["id"] for saved in existing}
     for target in replacement_ids:
         if target not in known:
@@ -273,8 +302,17 @@ def add_knowledge_record(
     record_id = f"K-{now:%Y%m%dT%H%M%SZ}-{uuid4().hex[:12]}"
     record.update(id=record_id, recorded_at=now.isoformat(timespec="seconds").replace("+00:00", "Z"))
     path = root / RECORDS_DIR / f"{record_id}.json"
-    atomic_write(path, json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-    return {"record": record, "record_path": path.relative_to(root).as_posix()}, [], []
+    if not dry_run:
+        atomic_write(path, json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        for saved in existing:
+            if saved["id"] not in replacement_ids:
+                continue
+            updated = {**saved, "superseded_by": record_id, "superseded_at": record["recorded_at"]}
+            _write_record(root, updated)
+    result = {"record": record, "record_path": path.relative_to(root).as_posix()}
+    if dry_run:
+        result["dry_run"] = True
+    return result, [], []
 
 
 def _record_for_comparison(record: dict[str, Any]) -> dict[str, Any]:
@@ -356,13 +394,18 @@ def _source_problems(sources: list[dict[str, str]]) -> list[Problem]:
 def knowledge_status(root: Path, *, repo_id: str | None) -> dict[str, Any]:
     records, problems = _read_records(root, repo_id=repo_id)
     superseded = _superseded_ids(records)
+    deprecated = _deprecated_ids(records)
+    inactive = superseded | deprecated
+    statuses = {
+        "active": len(records) - len(inactive),
+        "superseded": len(superseded),
+    }
+    if deprecated:
+        statuses["deprecated"] = len(deprecated)
     return {
         "repo_id": repo_id,
         "record_count": len(records),
-        "record_statuses": {
-            "active": len(records) - len(superseded),
-            "superseded": len(superseded),
-        },
+        "record_statuses": statuses,
         "problems": [problem.to_dict() for problem in problems],
     }
 
@@ -372,13 +415,14 @@ def show_knowledge_record(
 ) -> tuple[dict[str, Any], list[Problem]]:
     records, problems = _read_records(root, repo_id=repo_id)
     superseded = _superseded_ids(records)
+    deprecated = _deprecated_ids(records)
     for record in records:
         if record["id"] == record_id:
             return {
                 "record": _public_record(
                     root,
                     record,
-                    status="superseded" if record_id in superseded else "active",
+                    status=_record_status(record, superseded, deprecated),
                     observe_sources=True,
                 ),
                 "path": record["_path"],
@@ -399,14 +443,16 @@ def check_knowledge_records(
 ) -> tuple[dict[str, Any], list[Problem]]:
     records, problems = _read_records(root, repo_id=repo_id)
     superseded = _superseded_ids(records)
+    deprecated = _deprecated_ids(records)
+    inactive = superseded | deprecated
     results: list[dict[str, Any]] = []
     for record in records:
-        if not include_superseded and record["id"] in superseded:
+        if not include_superseded and record["id"] in inactive:
             continue
         item = _public_record(
             root,
             record,
-            status="superseded" if record["id"] in superseded else "active",
+            status=_record_status(record, superseded, deprecated),
             observe_sources=True,
         )
         results.append(item)
@@ -416,6 +462,111 @@ def check_knowledge_records(
         "record_count": len(results),
         "records": results,
     }, problems
+
+
+def resolve_knowledge_record(
+    root: Path, *, record_id: str, repo_id: str | None,
+) -> tuple[dict[str, Any] | None, list[Problem]]:
+    records, problems = _read_records(root, repo_id=repo_id)
+    for record in records:
+        if record["id"] == record_id:
+            return record, problems
+    return None, [*problems, Problem("error", "knowledge_record_not_found", "Knowledge record not found", record_id)]
+
+
+def stale_knowledge_records(
+    root: Path, *, repo_id: str | None,
+) -> tuple[dict[str, Any], list[Problem]]:
+    records, problems = _read_records(root, repo_id=repo_id)
+    superseded = _superseded_ids(records)
+    deprecated = _deprecated_ids(records)
+    inactive = superseded | deprecated
+    active = [record for record in records if record["id"] not in inactive]
+    stale: list[dict[str, Any]] = []
+    for record in active:
+        statuses = _source_statuses(root, record)
+        if any(item["status"] != "unchanged" for item in statuses):
+            stale.append({
+                "id": record["id"], "repo_id": record.get("repo_id", ""), "path": record["_path"],
+                "claim": record["claim"], "kind": record.get("kind", ""),
+                "source_statuses": statuses,
+            })
+    return {
+        "repo_id": repo_id,
+        "record_count": len(active),
+        "stale_count": len(stale),
+        "records": stale,
+    }, problems
+
+
+def verify_knowledge_record(
+    root: Path, *, record_id: str, repo_id: str | None, accept: bool = False,
+) -> tuple[dict[str, Any], list[Problem], list[Problem]]:
+    record, problems = resolve_knowledge_record(root, record_id=record_id, repo_id=repo_id)
+    if record is None:
+        return {}, problems, []
+    records, _ = _read_records(root, repo_id=repo_id)
+    status = _record_status(record, _superseded_ids(records), _deprecated_ids(records))
+    if status != "active":
+        return {}, [*problems, Problem("error", "knowledge_record_inactive", f"Knowledge record is {status}", record["_path"])], []
+    statuses = _source_statuses(root, record)
+    stale = [item for item in statuses if item["status"] != "unchanged"]
+    if stale and not accept:
+        return {
+            "record_id": record_id,
+            "verified": False,
+            "source_statuses": statuses,
+        }, [*problems, Problem(
+            "error", "knowledge_verify_requires_accept",
+            "A cited source changed or is unavailable; review the claim and rerun with --accept",
+            record["_path"],
+        )], []
+    updated = {**record}
+    refs = []
+    updated_count = 0
+    for ref, status_item in zip(record.get("source_refs", []), statuses):
+        current = status_item.get("current_sha256") or ""
+        if current and current != ref["content_sha256"]:
+            updated_count += 1
+            refs.append({**ref, "content_sha256": current})
+        else:
+            refs.append(dict(ref))
+    if refs:
+        updated["source_refs"] = refs
+    updated["verified_at"] = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    if not _write_record(root, updated):
+        return {}, [*problems, Problem("error", "knowledge_record_not_writable",
+                                      "Only JSON Knowledge records can be verified in place", record["_path"])], []
+    refreshed, _ = resolve_knowledge_record(root, record_id=record_id, repo_id=repo_id)
+    assert refreshed is not None
+    public = _public_record(root, refreshed, status="active", observe_sources=True)
+    warnings = _source_problems(public["source_statuses"])
+    return {
+        "record": public,
+        "verified": True,
+        "verified_at": public["verified_at"],
+        "updated_sources": updated_count,
+        "source_statuses": public["source_statuses"],
+    }, problems, warnings
+
+
+def deprecate_knowledge_record(
+    root: Path, *, record_id: str, repo_id: str | None, reason: str = "",
+) -> tuple[dict[str, Any], list[Problem]]:
+    record, problems = resolve_knowledge_record(root, record_id=record_id, repo_id=repo_id)
+    if record is None:
+        return {}, problems
+    updated = {**record, "status": "deprecated",
+               "deprecated_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")}
+    if reason.strip():
+        updated["deprecated_reason"] = reason.strip()
+    if not _write_record(root, updated):
+        return {}, [*problems, Problem("error", "knowledge_record_not_writable",
+                                      "Only JSON Knowledge records can be deprecated in place", record["_path"])]
+    refreshed, _ = resolve_knowledge_record(root, record_id=record_id, repo_id=repo_id)
+    assert refreshed is not None
+    public = _public_record(root, refreshed, status="deprecated", observe_sources=True)
+    return {"record": public, "status": "deprecated"}, problems
 
 
 def query_knowledge_records(
@@ -428,13 +579,15 @@ def query_knowledge_records(
 ) -> tuple[dict[str, Any], list[Problem], list[Problem]]:
     records, problems = _read_records(root, repo_id=repo_id)
     superseded = _superseded_ids(records)
+    deprecated = _deprecated_ids(records)
+    inactive = superseded | deprecated
     needle = query.strip().casefold()
     terms = list(dict.fromkeys(_SEARCH_TERM.findall(needle)))
     if needle and not re.search(r"\w", needle):
         terms = [needle]
     ranked: list[tuple[bool, list[str], dict[str, Any]]] = []
     for record in records:
-        if not include_superseded and record["id"] in superseded:
+        if not include_superseded and record["id"] in inactive:
             continue
         fields = [
             str(record.get(key) or "").casefold()
@@ -458,7 +611,7 @@ def query_knowledge_records(
         public = _public_record(
             root,
             record,
-            status="superseded" if record["id"] in superseded else "active",
+            status=_record_status(record, superseded, deprecated),
             observe_sources=True,
         )
         warnings.extend(_source_problems(public["source_statuses"]))
@@ -506,7 +659,9 @@ def related_knowledge(
     records, problems = _read_records(root, repo_id=repo_id, include_workspace=True)
     warnings.extend(Problem("warning", p.code, p.message, p.path) for p in problems)
     superseded = _superseded_ids(records)
-    active = [record for record in records if record["id"] not in superseded]
+    deprecated = _deprecated_ids(records)
+    inactive = superseded | deprecated
+    active = [record for record in records if record["id"] not in inactive]
     terms = context_terms(context)
 
     ranked = []
@@ -525,16 +680,26 @@ def related_knowledge(
 
     ranked.sort(key=lambda item: item[0], reverse=True)
     selected = []
+    stale_records = []
+    clean_count = 0
     truncated = False
     for _rank, record in ranked:
-        if len(selected) == 5:
-            truncated = True
-            break
-        observed = _source_problems(_source_statuses(root, record))
+        statuses = _source_statuses(root, record)
+        observed = _source_problems(statuses)
+        claim = record["claim"]
         if observed:
             warnings.extend(observed)
+            if len(stale_records) < 5:
+                stale_records.append({
+                    "id": record["id"], "repo_id": record.get("repo_id", ""), "path": record["_path"],
+                    "kind": record.get("kind", ""), "claim": claim[:400], "claim_truncated": len(claim) > 400,
+                    "source_statuses": statuses,
+                })
             continue
-        claim = record["claim"]
+        if clean_count == 5:
+            truncated = True
+            continue
+        clean_count += 1
         selected.append({
             "id": record["id"], "repo_id": record.get("repo_id", ""), "path": record["_path"],
             "kind": record.get("kind", ""), "recorded_at": record.get("recorded_at", ""),
@@ -542,7 +707,7 @@ def related_knowledge(
             "claim": claim[:400], "claim_truncated": len(claim) > 400,
         })
     return {"repo_id": repo_id, "available_count": len(active), "records": selected,
-            "truncated": truncated}, warnings
+            "stale_records": stale_records, "truncated": truncated}, warnings
 
 
 def observe_graph_knowledge(root: Path, nodes: list[dict[str, Any]]) -> list[Problem]:
@@ -563,8 +728,10 @@ def knowledge_records_for_graph(
 ) -> tuple[list[dict[str, Any]], list[Problem]]:
     records, problems = _read_records(root, repo_id=repo_id)
     superseded = _superseded_ids(records)
+    deprecated = _deprecated_ids(records)
+    inactive = superseded | deprecated
     return [
         {**_public_record(root, record, status="active", observe_sources=False), "record_path": record["_path"]}
         for record in records
-        if record["id"] not in superseded
+        if record["id"] not in inactive
     ], problems

@@ -4,7 +4,7 @@ repoctl manages Markdown Tasks, searches project source and stores authored Know
 
 ## Run from Git
 
-Install the 2.1 wheel with `pip install ./repoctl-2.1.0-py3-none-any.whl` to use the `repoctl` executable. The installed command and the Git launcher provide the same operations. Dart analysis requires the SDK and the locked analyzer packages described below.
+Install the 2.2 wheel with `pip install ./repoctl-2.2.0-py3-none-any.whl` to use the `repoctl` executable. The installed command and the Git launcher provide the same operations. Dart analysis requires the SDK and the locked analyzer packages described below.
 
 Use Python 3.11 or newer. For Tasks, Board, Knowledge and text search, install the core runtime in this checkout:
 
@@ -54,19 +54,25 @@ Creation supplies metadata and a title. Add `--body-file <PATH>` to use an exist
 
 `parent` and `depends_on` link related Tasks. Each Task has its own status. Repository, area and owner metadata can describe the work. `docs/BOARD.md` is an optional overview; `backlog` commands edit its deferred-work entries.
 
+`template sync --from <template> [--dry-run | --apply]` force-updates template-owned workspace documents from a template checkout whose `docs/template-contract.json` lists `owned_paths`. It previews by default and is idempotent. Task files, Knowledge records, and PRD body content are preserved. Task links and Task IDs in `docs/PRD.md`, `docs/specs/`, `docs/architecture/`, and `docs/adr/` are removed; active Task links are added to `docs/BOARD.md` and archived Task links move under non-normative `## Provenance`. `docs/BOARD.md` keeps its project content under the template header.
+
+`task reopen <ID> --reason <text>` reopens a done or canceled Task as `doing`. Repeating `task start` while already doing is a no-op; repeating `task finish` with the same summary is a no-op. An unknown Task reference reports fuzzy candidates in the error message. `check` reports oversized Task documents and Handoffs as warnings without changing files. Handoff subheadings use `###`; a `##` heading in `--body` reports its line and suggests `###` or `--body-file`.
+
 ## Repositories and source navigation
 
 `repo list` shows registered repositories and detected candidates. `repo adopt` registers a selected Git root. Product repositories may live directly in `repos/` or in a collection under `repos/<name>/`. `repo list` suggests usable IDs even for directory names containing spaces or non-Latin characters. Use `repo adopt <path> --id <id>` to choose a name, or `repo adopt --all` to register all candidates with the suggested IDs.
 
 Use `--repo-id <ID>` to select a repository for source operations:
 
+- `context` combines the active Task, next action, relevant Knowledge, graph freshness, file pointers and Backlog in one compact result.
 - `index code` reads syntax and import facts from source files.
 - `graph build` refreshes the derived source index and available structural relationships.
 - `graph search` returns matching file snippets, with `--limit` controlling the result count.
 - `graph query` follows indexed file, symbol and dependency relationships.
 - `graph workflow` finds the implementation of a route or symbol.
+- `graph context <task-or-query> --budget 800` returns compact component and file:line pointers without source dumps.
 
-Graph state lives under `.repoctl-state/`. Query and workflow read the saved snapshot and report freshness and provider coverage. Run the returned build command to refresh or recover the snapshot. See the [Graph contract](docs/contracts/repoctl-graph-contract.md) for selectors and result fields.
+Graph state lives under `.repoctl-state/`. Query, workflow and context read the saved snapshot and report freshness and provider coverage. Run the returned build command to refresh or recover the snapshot. See the [Graph contract](docs/contracts/repoctl-graph-contract.md) for selectors and result fields.
 
 ## Knowledge
 
@@ -78,11 +84,23 @@ Use `knowledge add --claim …` or `--claim-file …` to save a separate decisio
 
 `knowledge query` searches the current workspace and its products. `knowledge show <ID>` opens a result directly. `knowledge status` and `knowledge check` use the same default scope. Use `--workspace` or `--repo-id <ID>` to narrow these reads. A Task's `repo_id` sets the scope of its Knowledge. A separate `knowledge add` takes a registered `--repo-id <ID>` for a product or `--workspace` for the workspace. `--source <PATH>` cites an existing workspace-relative file and records its content hash. `--applies-to <PATH>` records a path relative to the associated repository, or to the workspace for workspace notes.
 
-`knowledge query` searches active notes and reports which terms matched. A negative `--limit` returns all matches; zero returns counts only. `knowledge show` reads one record. Source observations distinguish `unchanged`, `changed`, `missing` and `unavailable`; `unavailable` means the file could not be read. Use `--replaces <ID>` when a new note corrects an earlier one; `query --include-superseded` includes replaced notes.
+`knowledge query` searches active notes and reports which terms matched. A negative `--limit` returns all matches; zero returns counts only. `knowledge show` reads one record. Source observations distinguish `unchanged`, `changed`, `missing` and `unavailable`; `unavailable` means the file could not be read. Use `--replaces <ID>` when a new note corrects an earlier one; `query --include-superseded` includes replaced and deprecated notes.
+
+Knowledge has an explicit lifecycle:
+
+- `knowledge stale` lists active records whose citations changed, disappeared or are unavailable.
+- `knowledge verify <ID>` records `verified_at`; use `--accept` to refresh changed source hashes after confirming the claim still holds.
+- `knowledge replace <ID> --claim ... --source ...` creates a new active record and records `superseded_by` on the old record.
+- `knowledge deprecate <ID> --reason ...` marks a record `deprecated`; default queries and Task context omit it.
+- `knowledge add --from-task <ID> --dry-run` previews a Task promotion without writing.
+
+Task `resume`, `start` and `create --start` include the relevant active Knowledge top records, stale record IDs, graph freshness and related file pointers. `task finish` and `task resume` offer a `## Knowledge` promotion cue.
 
 ## JSON and development
 
 Use `--json` for structured command results. The [JSON interface](docs/contracts/repoctl-json-contract.md) describes the response envelope, Task results and Knowledge observations.
+
+With `debug_mode` enabled, journal events record `session_id`, `trigger`, `variant`, `opportunity`, `output_bytes` and `returned_count` in addition to command, duration, outcome, target and references. Set them per invocation with `--session-id`, `--trigger`, `--variant` or the `REPOCTL_SESSION_ID`, `REPOCTL_TRIGGER`, `REPOCTL_VARIANT` environment variables.
 
 ```sh
 uv run --locked --extra structural pytest -q -ra
