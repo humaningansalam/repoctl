@@ -4,6 +4,7 @@ The source Graph records files, declarations, symbols, and relationships found b
 
 ## Commands
 
+- `graph context QUERY` returns compact component and file:line pointers for a Task reference or text query. `--budget` defaults to 800 approximate tokens; source snippets are omitted.
 - `graph build` analyzes the selected repository and updates its derived Graph and text index. `--rebuild` regenerates them from current inputs.
 - `graph search QUERY` searches current source and authored documents. Use `--repo-id ID` to select a repository or `--workspace` for workspace documents. `--limit` controls returned files (default 20; -1 returns all matches). `--format text|markdown` selects a readable rendering; `--json` returns structured results.
 - `graph query` reads the stored Graph using a file, import, symbol, caller, callee, or impact selector. It returns the matching nodes, edges, paths, and diagnostics. Impact traversal uses the requested depth.

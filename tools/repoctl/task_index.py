@@ -13,10 +13,10 @@ from typing import Any
 from .io import Problem, RepoctlError, atomic_write, repoctl_lock
 from .knowledge_records import context_terms
 from .markdown import section_content, section_ranges
-from .tasks import Task, _read_task_ids, _v1_task_form, load_task, task_folders
+from .tasks import Task, _read_task_ids, load_task, task_folders
 
 
-INDEX_PATH = Path(".repoctl-state/task-index/summary-v1")
+INDEX_PATH = Path(".repoctl-state/task-index/summary-v2")
 RELATED_LIMIT = 5
 PREVIEW_LIMIT = 400
 IDENTITY_FIELDS = {"id", "title", "status", "path", "repo_id", "parent"}
@@ -108,7 +108,7 @@ def _task_summary(task: Task) -> dict[str, Any]:
     if task.status != "done":
         return summary
     ranges = section_ranges(task.body)
-    for key, headings in (("decisions", {"## Decisions", "## 결정"}), ("result", {"## Result", "## 결과"})):
+    for key, headings in (("decisions", {"## Decisions"}), ("result", {"## Result"})):
         values = [section_content(task.body, section) for section in ranges if section.heading in headings]
         section = "\n\n".join(value for value in values if value.strip())
         summary[key] = section[:PREVIEW_LIMIT] if section else None
@@ -170,7 +170,7 @@ def _scan(root: Path, cache: dict[str, Any]) -> tuple[TaskIndex, dict[str, Any]]
                 index.identities[path] = entry["ids"]
             if problem := entry.get("problem"):
                 index.problems.append(Problem(**problem))
-            if (summary := entry.get("summary")) and not _v1_task_form(root, path, summary["task"]["id"]):
+            if summary := entry.get("summary"):
                 index.tasks.append(summary)
     return index, current
 

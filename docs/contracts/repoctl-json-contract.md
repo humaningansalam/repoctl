@@ -22,6 +22,12 @@ With `"debug_mode": true` in the workspace's `docs/repoctl.json`, commands that 
 
 `debug summary --json` reads the journal. It reports capture status, retained dates, counts by command and invalid entries. The journal rotates at 8 MiB. Set `REPOCTL_NO_JOURNAL=1` to suppress capture for an invocation while preserving workspace settings.
 
+## Context results
+
+`context` returns the selected active Task identity, `handoff`, `next_action`, relevant `knowledge` (including `stale_records`), `related_tasks`, `graph` (repository, compact `freshness`, materialization and `pointers` with file:line and optional component IDs), `backlog` and `budget`. `graph context` returns the same compact graph block for a Task reference or text query. Pointers omit source snippets.
+
+`task resume`, `task start` and `task create --start` include the same graph freshness/pointer block and Knowledge top records with stale record IDs. Task and Handoff size warnings are reported as warnings only.
+
 ## Task results
 
 Task identity includes `id`, `title`, `status`, `path`, `repo_id` and `parent`. Task paths are relative to the workspace. Use a workspace-relative document path such as `docs/tasks/review.md` to select a specific file. Other references can match an authored ID or a bare filename. If they select different documents, the command reports the matching paths so the caller can choose one. Selecting a document without a Task ID reports `missing_task_id` and its path.
@@ -37,13 +43,13 @@ Task identity includes `id`, `title`, `status`, `path`, `repo_id` and `parent`. 
 | `task resume <ID>` | `task`, authored `handoff`, active `knowledge` and scoped `related_tasks`. A blocked Task also returns `blocked_reason`. `--full` includes body and frontmatter |
 | `task handoff <ID> --body TEXT` or `--body-file PATH` | Replaces the authored Handoff and returns `task_id`, the same `path` and `status` |
 | `task resume` | The single live Task, or `task: null` and a `candidates` list |
-| `task create`, `start`, `block`, `finish`, `cancel` | `task_id`, resulting `path` and `status`. Starting a Task also returns `knowledge`. |
+| `task create`, `start`, `block`, `finish`, `cancel`, `reopen` | `task_id`, resulting `path` and `status`. Starting, reopening or creating a started Task also returns `knowledge` and `graph`. |
 
 For a selected Task, compact `task resume --json` lists the uniquely named level-two document sections in document order, omitting the Handoff when its text is already returned. CommonMark identifies block boundaries; headings inside lists, code or HTML are not document sections. Read an entry with `task show <ID> --section <HEADING>`. Section reads omit surrounding blank lines and preserve content indentation and trailing spaces. Use `task resume <ID> --full` to read the whole Markdown document, including frontmatter and repeated sections. With repeated Handoff sections, `--full` returns the complete body, sets `handoff` to `null` and includes a `duplicate_section` warning instead of selecting one section.
 
 If some Task files cannot be read or parsed, `check`, `task list`, and `task resume` without an ID return exit status 2 with the affected paths alongside the readable results. The check count includes readable Task documents. Implicit resume returns candidates for explicit selection when the scan is incomplete.
 
-Task statuses are `todo`, `doing`, `blocked`, `done` and `canceled`. Finishing and canceling update the selected document in place. Task selection reads `docs/tasks/` and `docs/archive/tasks/`; location does not determine status. Parent and dependency fields describe relationships; each Task changes status independently.
+Task statuses are `todo`, `doing`, `blocked`, `done` and `canceled`. Finishing and canceling update the selected document in place. `task reopen <ID> --reason <text>` sets a closed Task to `doing` and records the reason in `## Execution Log`. Repeating `start` while `doing` or `finish` with the same summary is a no-op. Task selection reads `docs/tasks/` and `docs/archive/tasks/`; location does not determine status. Parent and dependency fields describe relationships; each Task changes status independently.
 
 `task create --body-file` reads an authored UTF-8 Markdown body. Lifecycle commands retain the Task path and authored body. Titles, finish summaries and block/cancel reasons are plain text. Finishing with `--summary` or `--summary-file` records the text under `## Result`. Block and cancel reasons go in `## Execution Log`. If a trailing code or HTML block would absorb a new section, the section is placed before its containing section, or before an unsectioned body. A supplied block reason is also the current `blocked_reason` in Task frontmatter. Repeating the same block preserves the note. A new reason replaces the current one, and leaving `blocked` clears it. On resume, a blocked Task without an explicit current reason returns `null`.
 
@@ -67,7 +73,9 @@ The outcome of a completed Task stays in its Markdown. Finish and resume offer a
 
 Authored Markdown immediately under `docs/knowledge/` contributes a workspace note, or a product note when its frontmatter contains `repo_id`. The directory README is a guide.
 
-Record `status` is `active` or `superseded`. `source_statuses` observes each citation as `unchanged`, `changed`, `missing` or `unavailable`. A regular file citation hashes the entire file. A promoted Task citation includes its `section` and hashes that section's Markdown. Repoctl also checks the originating Task's ID and scope. Editing a Handoff or completing the Task preserves a citation to an unchanged Knowledge section. Applicability in `applies_to.paths` is relative to the associated repository, or to the workspace for workspace records.
+Record `status` is `active`, `superseded` or `deprecated`. `source_statuses` observes each citation as `unchanged`, `changed`, `missing` or `unavailable`. A regular file citation hashes the entire file. A promoted Task citation includes its `section` and hashes that section's Markdown. Repoctl also checks the originating Task's ID and scope. Editing a Handoff or completing the Task preserves a citation to an unchanged Knowledge section. Applicability in `applies_to.paths` is relative to the associated repository, or to the workspace for workspace records.
+
+`knowledge stale` lists active records with stale citations. `knowledge verify` sets `verified_at`; `--accept` refreshes changed hashes. `knowledge replace` creates a new active record and records `superseded_by` on the old record. `knowledge deprecate` sets `status: deprecated`. `knowledge add --from-task --dry-run` previews without writing.
 
 ## Source navigation
 

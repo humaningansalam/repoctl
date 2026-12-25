@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import tomllib
@@ -28,24 +29,40 @@ def _emit(args: argparse.Namespace, data: Any, problems=(), warnings=(), *, text
     errors = [p for p in items if p.get("severity", "error") == "error"]
     warnings = [*[_problem(p) for p in warnings], *[p for p in items if p.get("severity") == "warning"]]
     payload = {"ok": not errors, "command": args.command, "data": data, "problems": errors, "warnings": warnings}
+    output_bytes = 0
     if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+        rendered = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+        sys.stdout.write(rendered + "\n")
+        output_bytes += len((rendered + "\n").encode("utf-8"))
     else:
         if verbatim:
             sys.stdout.write(text)
+            output_bytes += len(text.encode("utf-8"))
         elif text:
-            print(text.rstrip())
+            rendered = text.rstrip()
+            sys.stdout.write(rendered + "\n")
+            output_bytes += len((rendered + "\n").encode("utf-8"))
         elif data:
-            print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+            rendered = json.dumps(data, ensure_ascii=False, indent=2, default=str)
+            sys.stdout.write(rendered + "\n")
+            output_bytes += len((rendered + "\n").encode("utf-8"))
         for p in [*errors, *warnings]:
             where = f" [{p['path']}]" if p.get("path") else ""
-            print(f"{p.get('code', 'error')}{where}: {p['message']}", file=sys.stderr)
+            line = f"{p.get('code', 'error')}{where}: {p['message']}"
+            sys.stderr.write(line + "\n")
+            output_bytes += len((line + "\n").encode("utf-8"))
     code = int(bool(errors)) if exit_code is None else exit_code
     if hasattr(args, "_started") and args.command != "debug.summary":
         try:
             from .debug import record_command
             duration_ms = round((time.monotonic() - args._started) * 1000)
-            record_command(_root(args), payload, exit_code=code, duration_ms=duration_ms, argv=args._argv)
+            record_command(
+                _root(args), payload, exit_code=code, duration_ms=duration_ms, argv=args._argv,
+                output_bytes=output_bytes,
+                session_id=getattr(args, "session_id", None) or os.environ.get("REPOCTL_SESSION_ID", ""),
+                trigger=getattr(args, "trigger", None) or os.environ.get("REPOCTL_TRIGGER", "cli"),
+                variant=getattr(args, "variant", None) or os.environ.get("REPOCTL_VARIANT", "default"),
+            )
         except Exception:
             pass  # Diagnostics must preserve the command's result if the journal is unavailable.
     return code
@@ -81,8 +98,9 @@ def cmd_debug_summary(args: argparse.Namespace) -> int:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
+    from .context import authority_warnings
     from .repositories import repo_check_problems, repo_layout
-    from .tasks import load_tasks, validate_tasks
+    from .tasks import load_tasks, task_size_warnings, validate_tasks
     root = _root(args)
     read_errors: list[Problem] = []
     tasks = load_tasks(root, problems=read_errors)
@@ -91,8 +109,11 @@ def cmd_check(args: argparse.Namespace) -> int:
     except (RepoctlError, OSError, UnicodeError) as error:
         read_errors.append(Problem.from_error(error))
         repo_problems = []
+    warnings: list[Problem] = [*authority_warnings(root)]
+    for task in tasks:
+        warnings.extend(task_size_warnings(task))
     problems = [*read_errors, *validate_tasks(tasks), *repo_problems]
-    return _emit(args, {"task_count": len(tasks)}, problems, exit_code=2 if read_errors else None,
+    return _emit(args, {"task_count": len(tasks)}, problems, warnings, exit_code=2 if read_errors else None,
                  text=f"Checked {len(tasks)} Task documents.")
 
 
@@ -154,24 +175,58 @@ def cmd_task_show(args: argparse.Namespace) -> int:
     return _emit(args, data, text=text, verbatim=bool(args.section) or not args.summary)
 
 
-def _emit_with_knowledge(args, root, data, text, *, repo_id, context, warnings=()):
+def _emit_with_knowledge(args, root, data, text, *, repo_id, context, warnings=(), task=None, include_knowledge=True):
+    from .context import graph_context
     from .knowledge_records import related_knowledge
+    from .tasks import task_size_warnings
+    extra_warnings = list(warnings)
+    if include_knowledge:
+        try:
+            knowledge, issues = related_knowledge(root, repo_id=repo_id, context=context)
+        except (OSError, UnicodeError, RepoctlError) as error:
+            knowledge = None
+            extra_warnings.append(Problem("warning", "knowledge_unavailable", str(error)))
+        else:
+            data["knowledge"] = knowledge
+            extra_warnings.extend(issues)
+    else:
+        knowledge = None
     try:
-        knowledge, issues = related_knowledge(root, repo_id=repo_id, context=context)
+        graph, graph_issues = graph_context(root, query=context, task=task, repo_id=repo_id, budget=800)
     except (OSError, UnicodeError, RepoctlError) as error:
-        return _emit(args, data, warnings=[*warnings, Problem("warning", "knowledge_unavailable", str(error))],
-                     text=text)
-    data["knowledge"] = knowledge
-    if not args.json and knowledge["records"]:
-        lines = []
-        for entry in knowledge["records"]:
-            source = entry["path"]
-            suffix = "…" if entry["claim_truncated"] else ""
-            lines.append(f"- {entry['id']} ({source}): {entry['claim']}{suffix}")
-            if entry.get("source_paths"):
-                lines.append("  Sources: " + ", ".join(entry["source_paths"]))
-        text += "\n\nKnowledge\n" + "\n".join(lines)
-    return _emit(args, data, warnings=[*warnings, *issues], text=text)
+        graph = {"repository": None, "freshness": {"status": "unavailable"}, "pointers": []}
+        graph_issues = [Problem("warning", "graph_context_unavailable", str(error))]
+    graph.pop("task", None)
+    data["graph"] = graph
+    extra_warnings.extend(graph_issues)
+    if task is not None:
+        extra_warnings.extend(task_size_warnings(task))
+    if not args.json:
+        additions: list[str] = []
+        if knowledge and knowledge["records"]:
+            additions.append("Knowledge")
+            for entry in knowledge["records"]:
+                suffix = "…" if entry["claim_truncated"] else ""
+                additions.append(f"- {entry['id']} ({entry['path']}): {entry['claim']}{suffix}")
+                if entry.get("source_paths"):
+                    additions.append("  Sources: " + ", ".join(entry["source_paths"]))
+        if knowledge and knowledge.get("stale_records"):
+            additions.append("Stale Knowledge")
+            for entry in knowledge["stale_records"]:
+                additions.append(f"- {entry['id']} ({entry['path']}): {entry['claim']}")
+        repository = graph.get("repository") or {}
+        if repository:
+            freshness = graph.get("freshness") or {}
+            additions.append(f"Graph {repository.get('id')}: {freshness.get('status', 'unavailable')}")
+            if freshness.get("refresh_command"):
+                additions.append(f"  Refresh: {freshness['refresh_command']}")
+            for pointer in graph.get("pointers", []):
+                components = pointer.get("component_ids") or []
+                suffix = f" [{', '.join(components)}]" if components else ""
+                additions.append(f"- {pointer['path']}:{pointer['line']}{suffix}")
+        if additions:
+            text += "\n\n" + "\n".join(additions)
+    return _emit(args, data, warnings=extra_warnings, text=text)
 
 
 def cmd_task_resume(args: argparse.Namespace) -> int:
@@ -228,7 +283,7 @@ def cmd_task_resume(args: argparse.Namespace) -> int:
             "- {id} {title} ({path})".format_map(entry) for entry in related)
     text = _offer_knowledge_promotion(data, text, task.id, task.rel_path, task.body)
     warnings.extend(Problem("warning", problem.code, problem.message, problem.path) for problem in index.problems)
-    return _emit_with_knowledge(args, root, data, text, repo_id=task.repo_id, context=context, warnings=warnings)
+    return _emit_with_knowledge(args, root, data, text, repo_id=task.repo_id, context=context, warnings=warnings, task=task)
 
 
 def _offer_knowledge_promotion(data: dict[str, Any], text: str, task_id: str, path: str, body: str) -> str:
@@ -242,10 +297,10 @@ def _offer_knowledge_promotion(data: dict[str, Any], text: str, task_id: str, pa
 
 def _emit_task_edit(args, root, edit, status, text):
     from .markdown import parse_frontmatter, section_body
+    from .tasks import load_task
     data = {"task_id": edit.task_id, "path": edit.path, "status": status}
-    if status not in {"done", "doing"}:
-        return _emit(args, data, text=text)
     fields, body = parse_frontmatter(edit.text)
+    task = load_task(root / edit.path, root)
     if status == "done":
         text = _offer_knowledge_promotion(data, text, edit.task_id, edit.path, body)
         return _emit(args, data, text=text)
@@ -255,8 +310,12 @@ def _emit_task_edit(args, root, edit, status, text):
         if error.code not in {"missing_section", "duplicate_section"}:
             raise
         handoff = ""
-    return _emit_with_knowledge(args, root, data, text, repo_id=fields.get("repo_id") or "",
-                                context=f"{fields.get('title') or ''}\n{handoff}")
+    include_knowledge = status == "doing"
+    return _emit_with_knowledge(
+        args, root, data, text, repo_id=fields.get("repo_id") or "",
+        context=f"{fields.get('title') or ''}\n{handoff}", task=task,
+        include_knowledge=include_knowledge,
+    )
 
 
 def _task_product_id(root: Path, repo_id: str | None) -> str:
@@ -291,18 +350,22 @@ def _read_note_arg(root: Path, value: str | None, file: str | None) -> str:
 
 
 def cmd_task_handoff(args: argparse.Namespace) -> int:
-    from .tasks import apply_task_edit, prepare_task_handoff
+    from .tasks import apply_task_edit, load_task, prepare_task_handoff, task_size_warnings
     root = _root(args)
     message = _read_authored_text(root, args.body_file) if args.body_file else args.body
     with repoctl_lock(root):
         edit, status = prepare_task_handoff(root, args.task_id, message)
         apply_task_edit(root, edit)
+    task = load_task(root / edit.path, root)
     return _emit(args, {"task_id": edit.task_id, "path": edit.path, "status": status},
-                 text=f"Updated Handoff in {edit.path}")
+                 warnings=task_size_warnings(task), text=f"Updated Handoff in {edit.path}")
 
 
 def cmd_task_transition(args: argparse.Namespace) -> int:
-    from .tasks import apply_task_edit, prepare_task_block, prepare_task_cancel, prepare_task_finish, prepare_task_start
+    from .tasks import (
+        apply_task_edit, prepare_task_block, prepare_task_cancel, prepare_task_finish,
+        prepare_task_reopen, prepare_task_start,
+    )
     root = _root(args)
     operation = args.command.split(".")[-1]
     with repoctl_lock(root):
@@ -310,12 +373,15 @@ def cmd_task_transition(args: argparse.Namespace) -> int:
             edit = prepare_task_finish(root, args.task_id, summary=_read_note_arg(root, args.summary, args.summary_file))
         elif operation == "start":
             edit = prepare_task_start(root, args.task_id)
+        elif operation == "reopen":
+            reason = _read_note_arg(root, args.reason, args.reason_file)
+            edit = prepare_task_reopen(root, args.task_id, reason=reason)
         else:
             reason = _read_note_arg(root, args.reason, args.reason_file)
             prepare = prepare_task_cancel if operation == "cancel" else prepare_task_block
             edit = prepare(root, args.task_id, reason=reason)
         apply_task_edit(root, edit)
-    status = {"start": "doing", "finish": "done", "cancel": "canceled", "block": "blocked"}[operation]
+    status = {"start": "doing", "finish": "done", "cancel": "canceled", "block": "blocked", "reopen": "doing"}[operation]
     return _emit_task_edit(args, root, edit, status, f"{edit.task_id}: {status}")
 
 
@@ -444,8 +510,31 @@ def cmd_graph_search(args: argparse.Namespace) -> int:
     return _emit(args, data, problems, text="" if args.json or not data else render(data))
 
 
+def cmd_context(args: argparse.Namespace) -> int:
+    from .context import build_context, render_context_text
+    root = _root(args)
+    data, warnings = build_context(
+        root, task_id=args.task_id, repo_id=args.repo_id or "",
+        workspace=args.workspace, budget=args.budget,
+    )
+    return _emit(args, data, warnings=warnings, text=render_context_text(data))
+
+
+def cmd_graph_context(args: argparse.Namespace) -> int:
+    from .context import graph_context, render_graph_context_text
+    root = _root(args)
+    data, warnings = graph_context(
+        root, query=args.query, repo_id=args.repo_id or "", budget=args.budget,
+    )
+    return _emit(args, data, warnings=warnings, text=render_graph_context_text(data))
+
+
 def cmd_knowledge(args: argparse.Namespace) -> int:
-    from .knowledge_records import add_knowledge_record, check_knowledge_records, knowledge_status, query_knowledge_records, show_knowledge_record
+    from .knowledge_records import (
+        add_knowledge_record, check_knowledge_records, deprecate_knowledge_record,
+        knowledge_status, query_knowledge_records, resolve_knowledge_record,
+        show_knowledge_record, stale_knowledge_records, verify_knowledge_record,
+    )
     root = _root(args)
     repo_id = args.repo_id or ""
     operation = args.command.split(".")[-1]
@@ -477,7 +566,8 @@ def cmd_knowledge(args: argparse.Namespace) -> int:
             data, problems, warnings = add_knowledge_record(
                 root, repo_id=repo_id, kind=args.kind, claim=claim, reason=reason,
                 sources=args.source, applies_to=args.applies_to, replaces=args.replaces, author=args.author,
-                from_task=task, section=args.section if args.section is not None else "Knowledge")
+                from_task=task, section=args.section if args.section is not None else "Knowledge",
+                dry_run=args.dry_run)
     elif operation == "show":
         data, problems = show_knowledge_record(root, record_id=args.record_id, repo_id=query_scope)
     elif operation == "check":
@@ -485,10 +575,56 @@ def cmd_knowledge(args: argparse.Namespace) -> int:
     elif operation == "query":
         data, problems, warnings = query_knowledge_records(root, repo_id=query_scope, query=args.query,
                 include_superseded=args.include_superseded, limit=args.limit)
+    elif operation == "stale":
+        data, problems = stale_knowledge_records(root, repo_id=query_scope)
+    elif operation == "verify":
+        with repoctl_lock(root):
+            data, problems, warnings = verify_knowledge_record(
+                root, record_id=args.record_id, repo_id=query_scope, accept=args.accept)
+    elif operation == "deprecate":
+        with repoctl_lock(root):
+            reason = _read_note_arg(root, args.reason, args.reason_file)
+            data, problems = deprecate_knowledge_record(
+                root, record_id=args.record_id, repo_id=query_scope, reason=reason)
+    elif operation == "replace":
+        if args.section is not None and args.from_task is None:
+            raise RepoctlError("--section requires --from-task", code="argparse_error")
+        claim = _read_note_arg(root, args.claim, args.claim_file)
+        reason = _read_note_arg(root, args.reason, args.reason_file)
+        with repoctl_lock(root):
+            target, target_problems = resolve_knowledge_record(root, record_id=args.record_id, repo_id=query_scope)
+            if target is None:
+                data, problems = {}, target_problems
+            else:
+                target_repo = str(target.get("repo_id") or "")
+                task = None
+                if args.from_task is not None:
+                    from .tasks import resolve_task
+                    task = resolve_task(root, args.from_task)
+                    if target_repo != task.repo_id:
+                        raise RepoctlError("The Task belongs to a different scope", code="task_scope_mismatch", path=task.rel_path)
+                data, problems, warnings = add_knowledge_record(
+                    root, repo_id=target_repo, kind=args.kind, claim=claim, reason=reason,
+                    sources=args.source, applies_to=args.applies_to, replaces=[args.record_id],
+                    author=args.author, from_task=task,
+                    section=args.section if args.section is not None else "Knowledge",
+                    dry_run=args.dry_run)
+                if data:
+                    data["replaced"] = args.record_id
     else:
         data = knowledge_status(root, repo_id=query_scope)
         problems = data.pop("problems", [])
     return _emit(args, data, problems, warnings)
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a positive integer") from error
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -496,6 +632,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="store_true", help="show runtime version")
     parser.add_argument("--json", action="store_true", help="return a JSON result")
     parser.add_argument("--workspace-root", help="workspace directory; defaults to REPOCTL_WORKSPACE_ROOT or cwd")
+    parser.add_argument("--session-id", help="session ID recorded in the debug journal")
+    parser.add_argument("--trigger", help="invocation trigger recorded in the debug journal")
+    parser.add_argument("--variant", help="experiment variant recorded in the debug journal")
     parser.set_defaults(command="")
     groups = parser.add_subparsers(dest="group")
 
@@ -503,6 +642,9 @@ def build_parser() -> argparse.ArgumentParser:
         child = sub.add_parser(name, help=help, description=help)
         child.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="return a JSON result")
         child.add_argument("--workspace-root", default=argparse.SUPPRESS, help="workspace directory")
+        child.add_argument("--session-id", default=argparse.SUPPRESS, help="session ID recorded in the debug journal")
+        child.add_argument("--trigger", default=argparse.SUPPRESS, help="invocation trigger recorded in the debug journal")
+        child.add_argument("--variant", default=argparse.SUPPRESS, help="experiment variant recorded in the debug journal")
         child.set_defaults(command=identity, func=func)
         return child
 
@@ -529,6 +671,11 @@ def build_parser() -> argparse.ArgumentParser:
     debug = group("debug", "Inspect workspace command diagnostics.")
     command(debug, "summary", "debug.summary", cmd_debug_summary, "Summarize the local command journal.")
     command(groups, "check", "check", cmd_check, "Check all Task documents and repository registration.")
+    context = command(groups, "context", "context", cmd_context,
+                      "Show compact Task, Knowledge, Graph and Backlog context.")
+    context.add_argument("task_id", nargs="?", help="Task ID or document path")
+    scope(context)
+    context.add_argument("--budget", type=_positive_int, default=800, help="approximate token budget for pointers")
 
     repo = group("repo", "Select and register repositories.")
     command(repo, "list", "repo.list", cmd_repo, "List repositories and unregistered candidates.")
@@ -573,10 +720,11 @@ def build_parser() -> argparse.ArgumentParser:
         ("finish", "Mark a Task done and optionally record its Result."),
         ("cancel", "Mark a Task canceled without moving its document."),
         ("block", "Set a Task to blocked."),
+        ("reopen", "Reopen a closed Task and record why."),
     ):
         child = command(task, name, f"task.{name}", cmd_task_transition, help)
         child.add_argument("task_id", help="Task ID or document path")
-        if name in {"cancel", "block"}:
+        if name in {"cancel", "block", "reopen"}:
             text_input(child, "reason")
         if name == "finish":
             text_input(child, "summary")
@@ -619,9 +767,16 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("query", help="search text")
     search.add_argument("--limit", type=int, default=20, help="maximum results; -1 means all")
     search.add_argument("--format", choices=("text", "markdown"), default="text", help="human-readable format")
+    graph_context_command = command(
+        graph, "context", "graph.context", cmd_graph_context,
+        "Show compact component and file pointers for a Task or query.",
+    )
+    scope(graph_context_command, workspace=False)
+    graph_context_command.add_argument("query", help="Task ID/path or search text")
+    graph_context_command.add_argument("--budget", type=_positive_int, default=800, help="approximate token budget for pointers")
 
     knowledge = group("knowledge", "Store and query reusable claims with source citations.")
-    for name in ("add", "show", "query", "check", "status"):
+    for name in ("add", "show", "query", "check", "status", "stale", "verify", "replace", "deprecate"):
         child = command(knowledge, name, f"knowledge.{name}", cmd_knowledge, f"{name.title()} Knowledge records.")
         scope(child)
         if name == "add":
@@ -634,14 +789,32 @@ def build_parser() -> argparse.ArgumentParser:
             child.add_argument("--applies-to", action="append", default=[], help="repository-relative file; repeat as needed")
             child.add_argument("--replaces", action="append", default=[], help="replaced record ID; repeat as needed")
             child.add_argument("--author", default="", help="record author")
+            child.add_argument("--dry-run", action="store_true", help="preview without writing")
         elif name == "show":
             child.add_argument("record_id", help="Knowledge record ID")
         elif name == "check":
             child.add_argument("--include-superseded", action="store_true", help="also check historical citations")
         elif name == "query":
             child.add_argument("query", help="search text")
-            child.add_argument("--include-superseded", action="store_true", help="include replaced records")
+            child.add_argument("--include-superseded", action="store_true", help="include replaced and deprecated records")
             child.add_argument("--limit", type=int, default=10, help="maximum returned records; -1 means all, 0 returns counts only")
+        elif name == "verify":
+            child.add_argument("record_id", help="Knowledge record ID")
+            child.add_argument("--accept", action="store_true", help="refresh changed source hashes after confirming the claim")
+        elif name == "deprecate":
+            child.add_argument("record_id", help="Knowledge record ID")
+            text_input(child, "reason")
+        elif name == "replace":
+            child.add_argument("record_id", help="Knowledge record ID to replace")
+            child.add_argument("--kind", default="", help="optional free-form record kind")
+            claim = text_input(child, "claim")
+            claim.add_argument("--from-task", help="promote an authored Task section by ID or document path")
+            child.add_argument("--section", help="exact Task section heading to promote (default: Knowledge)")
+            text_input(child, "reason")
+            child.add_argument("--source", action="append", default=[], help="workspace-relative source; repeat as needed")
+            child.add_argument("--applies-to", action="append", default=[], help="repository-relative file; repeat as needed")
+            child.add_argument("--author", default="", help="record author")
+            child.add_argument("--dry-run", action="store_true", help="preview without writing")
     return parser
 
 
