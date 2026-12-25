@@ -43,18 +43,33 @@ def _template_contract(template_root: Path) -> dict[str, Any]:
 def _merge_board(template_text: str, existing_text: str | None) -> str:
     if existing_text is None or not existing_text.strip():
         return template_text
-    if existing_text.strip() == template_text.strip():
+    template = template_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    existing = existing_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if existing == template:
         return template_text
-    lines = existing_text.splitlines()
-    start = next((index for index, line in enumerate(lines) if line.startswith("## ")), None)
-    if start is None:
-        heading = next((index for index, line in enumerate(lines) if line.startswith("# ")), None)
-        body_lines = lines[(heading + 1 if heading is not None else 0):]
-        body = "\n".join(body_lines).strip()
-        if body.startswith("Optional links to current Tasks"):
-            body = ""
-    else:
-        body = "\n".join(lines[start:]).strip()
+    template_lines = template.splitlines()
+    intro_lines = template_lines[1:] if template_lines and template_lines[0].startswith("# ") else template_lines
+    while intro_lines and not intro_lines[0].strip():
+        intro_lines.pop(0)
+    template_intro = "\n".join(intro_lines).strip()
+    lines = existing.splitlines()
+    if lines and lines[0].startswith("# "):
+        lines = lines[1:]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    remaining = "\n".join(lines)
+    if template_intro and (remaining == template_intro or remaining.startswith(template_intro + "\n")):
+        lines = remaining[len(template_intro):].splitlines()
+        while lines and not lines[0].strip():
+            lines.pop(0)
+    elif lines and lines[0].lstrip().startswith("Optional links to current Tasks"):
+        index = 0
+        while index < len(lines) and lines[index].strip():
+            index += 1
+        lines = lines[index:]
+        while lines and not lines[0].strip():
+            lines.pop(0)
+    body = "\n".join(lines).strip()
     if not body:
         return template_text
     return template_text.rstrip() + "\n\n" + body + "\n"

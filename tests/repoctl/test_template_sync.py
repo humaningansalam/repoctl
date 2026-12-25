@@ -159,3 +159,57 @@ def test_template_sync_rejects_missing_or_invalid_contract(tmp_path: Path, capsy
     assert code == 2 and payload["problems"][0]["code"] == "template_contract_invalid"
     code, payload = run_json(workspace, capsys, "template", "sync", "--from", str(tmp_path / "missing"))
     assert code == 2 and payload["problems"][0]["code"] == "template_source_missing"
+
+
+def test_template_sync_board_without_sections_keeps_project_table(tmp_path: Path, capsys) -> None:
+    template = make_template(tmp_path)
+    workspace = old_workspace(tmp_path / "ws")
+    board_path = workspace / "docs/BOARD.md"
+    project_table = "# BOARD\n\nProject preamble.\n\n| Task | Outcome |\n| --- | --- |\n| [One](tasks/one.md) | Keep |\n"
+    board_path.write_text(project_table, encoding="utf-8")
+    assert run_json(workspace, capsys, "template", "sync", "--from", str(template), "--apply")[0] == 0
+    applied = board_path.read_text(encoding="utf-8")
+    assert "Project preamble." in applied and "| [One](tasks/one.md) | Keep |" in applied
+    assert applied.startswith("# Work Overview\n\nTemplate board format.\n")
+    assert applied.count("Template board format.") == 1
+    before = board_path.read_bytes()
+    code, payload = run_json(workspace, capsys, "template", "sync", "--from", str(template), "--dry-run")
+    assert code == 0 and payload["data"]["changed_count"] == 0
+    assert board_path.read_bytes() == before
+
+
+def test_template_sync_board_preamble_and_backlog_survive_rerun(tmp_path: Path, capsys) -> None:
+    template = make_template(tmp_path)
+    workspace = old_workspace(tmp_path / "ws")
+    board_path = workspace / "docs/BOARD.md"
+    board_path.write_text(
+        "# Current work\n\nProject preamble stays.\n\n## Backlog\n\n- Keep this backlog item\n",
+        encoding="utf-8",
+    )
+    assert run_json(workspace, capsys, "template", "sync", "--from", str(template), "--apply")[0] == 0
+    applied = board_path.read_text(encoding="utf-8")
+    assert "Project preamble stays." in applied
+    assert "## Backlog\n\n- Keep this backlog item" in applied
+    assert applied.startswith("# Work Overview\n\nTemplate board format.\n")
+    before = board_path.read_bytes()
+    code, payload = run_json(workspace, capsys, "template", "sync", "--from", str(template), "--dry-run")
+    assert code == 0 and payload["data"]["changed_count"] == 0
+    assert board_path.read_bytes() == before
+
+
+def test_template_sync_already_current_board_is_idempotent(tmp_path: Path, capsys) -> None:
+    template = make_template(tmp_path)
+    workspace = old_workspace(tmp_path / "ws")
+    board_path = workspace / "docs/BOARD.md"
+    board_path.write_text(
+        "# Work Overview\n\nTemplate board format.\n\n## Project\n\n- Keep project entry\n",
+        encoding="utf-8",
+    )
+    assert run_json(workspace, capsys, "template", "sync", "--from", str(template), "--apply")[0] == 0
+    applied = board_path.read_text(encoding="utf-8")
+    assert applied.count("Template board format.") == 1
+    assert "## Project\n\n- Keep project entry" in applied
+    before_rerun = board_path.read_bytes()
+    code, payload = run_json(workspace, capsys, "template", "sync", "--from", str(template), "--dry-run")
+    assert code == 0 and payload["data"]["changed_count"] == 0
+    assert board_path.read_bytes() == before_rerun
