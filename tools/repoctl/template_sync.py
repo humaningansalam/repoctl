@@ -7,12 +7,13 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .authority import authority_files
 from .io import Problem, RepoctlError, publish_text, source_lines
+from .repositories import load_workspace_settings
 
 CONTRACT_PATH = "docs/template-contract.json"
 CONTRACT_SCHEMA = "agent-handoff-template.contract"
 BOARD_PATH = "docs/BOARD.md"
-AUTHORITY_DIRS = ("specs", "architecture", "adr")
 TASK_LINK = re.compile(r"\[([^\]]*)\]\(([^)]*tasks/[^)]*)\)")
 TASK_ID = re.compile(r"\bT-(?:\d{14}Z(?:-[A-Za-z0-9]+)?|[A-Za-z][A-Za-z0-9-]*)\b")
 H2 = re.compile(r"^##\s+(.+?)\s*$")
@@ -98,14 +99,6 @@ def _ensure_backlog_section(board_text: str) -> str:
     if re.search(r"(?m)^##\s+Backlog\s*$", board_text):
         return board_text
     return board_text.rstrip() + "\n\n## Backlog\n"
-
-
-def _authority_paths(root: Path, files: dict[str, str]) -> list[str]:
-    paths = [path for path in files if path == "docs/PRD.md"]
-    for folder in AUTHORITY_DIRS:
-        prefix = f"docs/{folder}/"
-        paths.extend(sorted(path for path in files if path.startswith(prefix) and path.endswith(".md")))
-    return sorted(set(paths))
 
 
 def _migrate_authority_text(
@@ -206,23 +199,18 @@ def sync_template(
         else:
             new_text = template_text
         files[relative] = new_text
-    authority = [path for path in (root / "docs" / "PRD.md",) if path.is_file()]
-    for folder in AUTHORITY_DIRS:
-        base = root / "docs" / folder
-        if base.exists():
-            for path in sorted(base.rglob("*.md")):
-                relative = path.relative_to(root).as_posix()
-                if relative not in files and path.is_file():
-                    authority.append(path)
+    root_resolved = root.resolve()
+    authority, authority_warnings = authority_files(root, load_workspace_settings(root))
     for path in authority:
-        relative = path.relative_to(root).as_posix()
+        relative = path.relative_to(root_resolved).as_posix()
         if relative not in original:
-            original[relative] = _read_text(path)
+            original[relative] = _read_text(root / relative)
         files.setdefault(relative, original[relative])
     migrated_active: list[dict[str, str]] = []
     migrated_archived: list[dict[str, str]] = []
     board_text = files.get(BOARD_PATH, original.get(BOARD_PATH, ""))
-    for relative in _authority_paths(root, files):
+    for path in authority:
+        relative = path.relative_to(root_resolved).as_posix()
         if relative not in files:
             continue
         updated, active, archived, changed = _migrate_authority_text(root, relative, files[relative])
@@ -265,7 +253,7 @@ def sync_template(
             "archived_task_links": migrated_archived,
         },
     }
-    return data, []
+    return data, authority_warnings
 
 
 def render_sync_text(data: dict[str, Any]) -> str:

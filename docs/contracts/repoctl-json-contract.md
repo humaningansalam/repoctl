@@ -22,6 +22,12 @@ With `"debug_mode": true` in the workspace's `docs/repoctl.json`, commands that 
 
 `debug summary --json` reads the journal. It reports capture status, retained dates, counts by command and invalid entries. The journal rotates at 8 MiB. Set `REPOCTL_NO_JOURNAL=1` to suppress capture for an invocation while preserving workspace settings.
 
+## Workspace settings and authority checks
+
+`docs/repoctl.json` is a JSON object. `authority_paths` is an array of workspace-relative file or directory paths. A file contributes itself; a directory contributes its `.md` files recursively. When `authority_paths` is absent, the fallback is `["docs/PRD.md", "docs/specs", "docs/architecture", "docs/adr"]`. Duplicate and overlapping paths are deduplicated by resolved file.
+
+`check` emits `authority_config_invalid` warnings for non-array values, non-string or empty entries, absolute paths, paths escaping the workspace, and missing paths. It emits `authority_task_reference` warnings for Task links or Task IDs in configured authority documents outside fenced code blocks and `## Provenance`. Invalid JSON or a non-object `docs/repoctl.json` reports `invalid_repoctl_settings`. `template sync` migrates authority Task links using the same configured paths and returns the same configuration warnings.
+
 ## Template sync results
 
 `template sync --from <template>` returns `template` metadata (`path`, `schema`, `version`, `repoctl`), `dry_run`, `changed_count`, `unchanged_count`, `changes` (`path`, `action`, `bytes`) and `migrated` (`active_task_links`, `archived_task_links`). Dry-run is the default; `--apply` writes the listed files.

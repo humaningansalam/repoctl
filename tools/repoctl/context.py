@@ -52,16 +52,10 @@ def next_action(handoff: str | None) -> str:
 
 
 def authority_warnings(root: Path) -> list[Problem]:
-    files = [root / "docs" / "PRD.md"]
-    for folder in ("specs", "architecture", "adr"):
-        base = root / "docs" / folder
-        if base.exists():
-            files.extend(sorted(base.rglob("*.md")))
-    warnings: list[Problem] = []
+    from .authority import authority_files
+    files, warnings = authority_files(root)
     for path in files:
-        if not path.exists() or path.is_symlink() or not path.is_file():
-            continue
-        relative = path.relative_to(root).as_posix()
+        relative = path.relative_to(root.resolve()).as_posix()
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as error:
