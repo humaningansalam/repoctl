@@ -104,3 +104,15 @@ def test_template_sync_migrates_configured_authority_category(tmp_path: Path, ca
     assert "[Policy Task](tasks/T-20261206120000Z--active.md)" in board
     # Unconfigured legacy categories are no longer migrated when authority_paths is explicit.
     assert "tasks/" in (workspace / "docs/PRD.md").read_text(encoding="utf-8")
+
+
+def test_task_id_inside_evidence_path_is_not_an_authority_reference(tmp_path: Path, capsys) -> None:
+    write_workspace(tmp_path)
+    write_settings(tmp_path, {"authority_paths": ["docs/security"]})
+    write_doc(
+        tmp_path, "docs/security/policy.md",
+        "# Security\n\nSee [evidence](../repos/app/T-20261206120000Z-run/result.json).\n",
+    )
+    code, payload = run_json(tmp_path, capsys, "check")
+    assert code == 0 and payload["ok"] is True
+    assert authority_warnings(payload) == []
