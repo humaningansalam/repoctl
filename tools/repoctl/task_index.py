@@ -6,10 +6,11 @@ import hashlib
 import json
 import os
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .archive_index import read_archive_index
 from .io import Problem, RepoctlError, atomic_write, repoctl_lock
 from .knowledge_records import context_terms
 from .markdown import section_content, section_ranges
@@ -27,6 +28,8 @@ class TaskIndex:
     identities: dict[Path, list[str]]
     tasks: list[dict[str, Any]]
     problems: list[Problem]
+    archived: list[dict[str, Any]] = field(default_factory=list)
+    archive_problems: list[Problem] = field(default_factory=list)
 
 
 def _text_list(value: Any) -> bool:
@@ -175,13 +178,18 @@ def _scan(root: Path, cache: dict[str, Any]) -> tuple[TaskIndex, dict[str, Any]]
     return index, current
 
 
+def _with_archive(root: Path, index: TaskIndex) -> TaskIndex:
+    archive = read_archive_index(root)
+    return TaskIndex(index.identities, index.tasks, index.problems, archive.entries, archive.problems)
+
+
 def load_task_index(root: Path, *, persist: bool = True) -> TaskIndex:
     """Read current summaries and optionally save changed derived state."""
     path = _cache_path(root)
     if path is None:
-        return _scan(root, {})[0]
+        return _with_archive(root, _scan(root, {})[0])
     if not persist:
-        return _scan(root, _read_cache(path) or {})[0]
+        return _with_archive(root, _scan(root, _read_cache(path) or {})[0])
     index = None
     try:
         with repoctl_lock(root, resource="task-index"):
@@ -193,7 +201,7 @@ def load_task_index(root: Path, *, persist: bool = True) -> TaskIndex:
         # A read-only workspace can still resolve the current Task documents.
         if index is None:
             index = _scan(root, _read_cache(path) or {})[0]
-    return index
+    return _with_archive(root, index)
 
 
 def refresh_task_index_entry(root: Path, relative: str) -> None:
@@ -234,8 +242,31 @@ def related_tasks(index: TaskIndex, task: Task, *, context: str) -> list[dict[st
         overlap = len(terms.intersection(summary["terms"]))
         if linked or overlap:
             ranked.append(((linked, overlap, summary["completed"], prior["path"]), summary))
+    for entry in index.archived:
+        if not entry.get("id") or entry["id"] == task.id:
+            continue
+        summary = {
+            "task": {
+                "id": entry["id"], "title": entry["title"], "status": "archived",
+                "path": entry["deleted_path"], "repo_id": "", "parent": "",
+            },
+            "decisions": None, "result": entry["result_summary"], "references": [],
+            "completed": entry["finished_at"],
+            "terms": sorted(context_terms("\n".join(value for value in
+                                     (entry["title"], entry["result_summary"]) if value))),
+            "archived": True,
+        }
+        linked = entry["id"] in references
+        overlap = len(terms.intersection(summary["terms"]))
+        if linked or overlap:
+            ranked.append(((linked, overlap, summary["completed"], summary["task"]["path"]), summary))
     ranked.sort(key=lambda match: match[0], reverse=True)
     fields = ("id", "title", "path", "repo_id", "status")
-    return [{**{key: summary["task"][key] for key in fields},
-             "decisions": summary["decisions"], "result": summary["result"]}
-            for _rank, summary in ranked[:RELATED_LIMIT]]
+    results = []
+    for _rank, summary in ranked[:RELATED_LIMIT]:
+        row = {**{key: summary["task"][key] for key in fields},
+               "decisions": summary["decisions"], "result": summary["result"]}
+        if summary.get("archived"):
+            row["archived"] = True
+        results.append(row)
+    return results
