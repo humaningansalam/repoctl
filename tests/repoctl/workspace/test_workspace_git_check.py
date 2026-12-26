@@ -74,6 +74,20 @@ def test_check_warns_on_non_main_branch_and_extra_branches(tmp_path: Path, capsy
     }
 
 
+def test_check_accepts_detached_head_without_branch_warning(tmp_path: Path, capsys) -> None:
+    write_workspace(tmp_path)
+    add_task(tmp_path, "task.md", task_text("one"))
+    init_workspace_git(tmp_path)
+    commit_all(tmp_path)
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    subprocess.run(["git", "checkout", "-q", "--detach", commit], cwd=tmp_path, check=True)
+    code, payload = run_json(tmp_path, capsys, "check")
+    assert code == 0
+    assert workspace_codes(payload) == []
+
+
 def test_check_warns_when_derived_state_is_tracked(tmp_path: Path, capsys) -> None:
     write_workspace(tmp_path)
     add_task(tmp_path, "task.md", task_text("one"))
