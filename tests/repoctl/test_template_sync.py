@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from tests.repoctl.task_lifecycle_helpers import task_text, write_workspace
+from tests.repoctl.task_lifecycle_helpers import init_repo, task_text, write_workspace
 from tests.repoctl.workspace.test_check import run_json
 
 
@@ -145,6 +145,26 @@ def test_template_sync_force_updates_owned_files_and_migrates_authority_links(tm
     assert second_code == 0
     assert second["data"]["changed_count"] == 0
     assert second["data"]["migrated"]["active_task_links"] == []
+
+
+def test_template_sync_preserves_direct_layout_product_readme(tmp_path: Path, capsys) -> None:
+    template = make_template(tmp_path)
+    workspace = old_workspace(tmp_path / "ws")
+    product = workspace / "repos"
+    init_repo(product)
+    product_readme = product / "README.md"
+    product_readme.write_text("# Product\n\nProduct-owned README.\n", encoding="utf-8")
+
+    code, payload = run_json(workspace, capsys, "template", "sync", "--from", str(template), "--apply")
+    assert code == 0
+    assert (workspace / "AGENTS.md").read_text() == "# Working in this project\n\nNew template guidance.\n"
+    assert product_readme.read_text() == "# Product\n\nProduct-owned README.\n"
+    assert "repos/README.md" not in {item["path"] for item in payload["data"]["changes"]}
+
+    rerun_code, rerun = run_json(workspace, capsys, "template", "sync", "--from", str(template), "--dry-run")
+    assert rerun_code == 0
+    assert rerun["data"]["changed_count"] == 0
+    assert product_readme.read_text() == "# Product\n\nProduct-owned README.\n"
 
 
 def test_template_sync_rejects_missing_or_invalid_contract(tmp_path: Path, capsys) -> None:
