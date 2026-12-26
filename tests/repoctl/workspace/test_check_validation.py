@@ -22,7 +22,7 @@ def test_check_accepts_minimal_task_with_authored_prose(tmp_path: Path, capsys) 
     assert code == 0
     assert payload["data"]["task_count"] == 1
     assert payload["problems"] == []
-    assert payload["warnings"] == []
+    assert [warning["code"] for warning in payload["warnings"]] == ["workspace_git_missing"]
     assert snapshot(tmp_path) == before
 
 
@@ -49,7 +49,8 @@ def test_parent_cycle_is_diagnostic_without_completion_gate(tmp_path: Path, caps
 
     code, checked = run_json(tmp_path, capsys, "check")
     assert code == 0
-    assert {warning["code"] for warning in checked["warnings"]} == {"parent_cycle"}
+    assert {warning["code"] for warning in checked["warnings"]
+            if warning["code"] != "workspace_git_missing"} == {"parent_cycle"}
     assert run_json(tmp_path, capsys, "task", "finish", "first")[0] == 0
     assert "status: done" in first.read_text()
     assert second.read_bytes() == second_original
@@ -73,7 +74,7 @@ def test_unknown_status_is_readable_but_not_silently_rewritten(tmp_path: Path, c
     before = snapshot(tmp_path)
     code, checked = run_json(tmp_path, capsys, "check")
     assert code == 0
-    assert checked["warnings"][0]["code"] == "unknown_status"
+    assert "unknown_status" in [warning["code"] for warning in checked["warnings"]]
     code, shown = run_json(tmp_path, capsys, "task", "show", "one")
     assert code == 0
     assert shown["data"]["status"] == "waiting-for-a-human"

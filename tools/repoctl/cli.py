@@ -98,9 +98,11 @@ def cmd_debug_summary(args: argparse.Namespace) -> int:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
+    from .archive_index import read_archive_index
     from .context import authority_warnings
     from .repositories import repo_check_problems, repo_layout
     from .tasks import load_tasks, task_size_warnings, validate_tasks
+    from .workspace_git import workspace_git_warnings
     root = _root(args)
     read_errors: list[Problem] = []
     tasks = load_tasks(root, problems=read_errors)
@@ -109,7 +111,12 @@ def cmd_check(args: argparse.Namespace) -> int:
     except (RepoctlError, OSError, UnicodeError) as error:
         read_errors.append(Problem.from_error(error))
         repo_problems = []
-    warnings: list[Problem] = [*authority_warnings(root)]
+    archive = read_archive_index(root)
+    warnings: list[Problem] = [
+        *authority_warnings(root),
+        *archive.problems,
+        *workspace_git_warnings(root),
+    ]
     for task in tasks:
         warnings.extend(task_size_warnings(task))
     problems = [*read_errors, *validate_tasks(tasks), *repo_problems]
@@ -157,28 +164,120 @@ def _task_row(task: Any) -> str:
 
 
 def cmd_task_list(args: argparse.Namespace) -> int:
+    from .archive_index import archive_task_data, read_archive_index
     from .repositories import current_product
     from .tasks import CLOSED_STATUSES, load_tasks
     root = _root(args)
     read_errors: list[Problem] = []
     tasks = load_tasks(root, problems=read_errors)
-    if args.status is not None:
+    archive = read_archive_index(root)
+    include_archive = args.all or args.status == "archived"
+    if args.status == "archived":
+        tasks = []
+    elif args.status is not None:
         tasks = [task for task in tasks if task.status == args.status]
     elif not args.all:
         tasks = [task for task in tasks if task.status not in CLOSED_STATUSES]
     if args.repo_id is not None:
         tasks = [task for task in tasks if task.repo_id == args.repo_id]
+        archived_entries = []
     elif (product := current_product(root)) is not None:
         tasks = [task for task in tasks if not task.repo_id or task.repo_id == product.id]
-    text = "\n".join(_task_row(task) for task in tasks) or ("No readable Tasks." if read_errors else "No Tasks.")
-    return _emit(args, {"tasks": [_task_data(task) for task in tasks]}, read_errors,
-                 text=text, exit_code=2 if read_errors else None)
+        archived_entries = archive.entries if include_archive else []
+    else:
+        archived_entries = archive.entries if include_archive else []
+    rows = [_task_row(task) for task in tasks]
+    rows.extend(
+        f"{entry['id']} archived {entry['title']}" for entry in archived_entries
+    )
+    text = "\n".join(rows) or ("No readable Tasks." if read_errors else "No Tasks.")
+    archived_data = [archive_task_data(entry, root) for entry in archived_entries]
+    return _emit(args, {"tasks": [*[_task_data(task) for task in tasks], *archived_data]},
+                 read_errors, warnings=archive.problems, text=text,
+                 exit_code=2 if read_errors else None)
+
+
+def cmd_task_search(args: argparse.Namespace) -> int:
+    from .archive_index import archive_task_data, read_archive_index, result_summary
+    from .tasks import load_tasks
+    root = _root(args)
+    query = args.query.strip()
+    if not query:
+        raise RepoctlError("Search query must not be empty", code="invalid_query")
+    read_errors: list[Problem] = []
+    tasks = load_tasks(root, problems=read_errors)
+    archive = read_archive_index(root)
+    needle = query.casefold()
+    results: list[dict[str, Any]] = []
+    for task in tasks:
+        summary = result_summary(task.body)
+        if needle in "\n".join((task.id, task.title, summary)).casefold():
+            results.append({
+                **_task_data(task),
+                "archived": False,
+                "result_summary": summary,
+            })
+    for entry in archive.entries:
+        if needle in "\n".join((entry["id"], entry["title"], entry["result_summary"])).casefold():
+            results.append(archive_task_data(entry, root))
+    rows = [
+        f"{row['id']} {'archived' if row.get('archived') else row['status']} {row['title']}"
+        for row in results
+    ]
+    text = "\n".join(rows) or "No matching Tasks."
+    return _emit(args, {"query": query, "results": results}, read_errors,
+                 warnings=archive.problems, text=text, exit_code=2 if read_errors else None)
+
+
+def cmd_task_archive(args: argparse.Namespace) -> int:
+    from .archive_index import archive_task
+    root = _root(args)
+    with repoctl_lock(root):
+        data, warnings = archive_task(root, args.task_id)
+    entry = data["entry"]
+    text = (
+        f"Archived {entry['id']} -> {data['index_path']}"
+        if data["deleted"] else f"Already archived {entry['id']}"
+    )
+    return _emit(args, data, warnings=warnings, text=text)
+
+
+def cmd_archive(args: argparse.Namespace) -> int:
+    from .archive_index import build_archive_index
+    root = _root(args)
+    with repoctl_lock(root):
+        data, warnings = build_archive_index(root, delete=bool(args.delete))
+    text = (
+        f"Indexed {data['indexed']} archived Task(s) in {data['index_path']}"
+        f"; deleted {data['deleted']} body file(s)."
+    )
+    return _emit(args, data, warnings=warnings, text=text)
 
 
 def cmd_task_show(args: argparse.Namespace) -> int:
+    from .archive_index import archive_task_data, find_archive_entry, read_archive_index
     from .markdown import section_body
     from .tasks import resolve_task
-    task = resolve_task(_root(args), args.task_id)
+    root = _root(args)
+    try:
+        task = resolve_task(root, args.task_id)
+    except RepoctlError as error:
+        if error.code != "task_not_found":
+            raise
+        archive = read_archive_index(root)
+        entry = find_archive_entry(archive, args.task_id)
+        if entry is None:
+            raise
+        if args.section:
+            raise RepoctlError(
+                f"Archived Task has no body: {entry['id']}",
+                code="archived_task_no_body", path=entry["deleted_path"],
+            )
+        data = archive_task_data(entry, root)
+        text = f"{entry['id']} archived {entry['title']}"
+        if not args.summary:
+            text += f"\n{entry['result_summary']}\n\nRestore: {data['restore_command']}"
+        return _emit(args, data, warnings=archive.problems, text=text)
     data = _task_data(task, full=not args.summary)
     text = _task_row(task) if args.summary else task.body
     if args.section:
@@ -242,14 +341,36 @@ def _emit_with_knowledge(args, root, data, text, *, repo_id, context, warnings=(
 
 
 def cmd_task_resume(args: argparse.Namespace) -> int:
+    from .archive_index import archive_task_data
     from .markdown import section_ranges
     from .repositories import current_product
     from .task_index import load_task_index, related_tasks
     from .tasks import OPEN_STATUSES, load_task, resolve_task, task_handoff_body
     root = _root(args)
     index = load_task_index(root)
+    warnings: list[Problem] = list(index.archive_problems)
     if args.task_id:
-        task = resolve_task(root, args.task_id, identities=index.identities)
+        try:
+            task = resolve_task(root, args.task_id, identities=index.identities)
+        except RepoctlError as error:
+            if error.code != "task_not_found":
+                raise
+            entry = next((item for item in index.archived if item["id"] == args.task_id.strip()), None)
+            if entry is None:
+                raise
+            data = archive_task_data(entry, root)
+            payload = {
+                "task": data,
+                "handoff": None,
+                "archived": True,
+                "result_summary": entry["result_summary"],
+                "restore_command": data["restore_command"],
+            }
+            text = (
+                f"{entry['id']} archived {entry['title']}\n"
+                f"{entry['result_summary']}\n\nRestore: {data['restore_command']}"
+            )
+            return _emit(args, payload, warnings=warnings, text=text)
         if args.repo_id is not None and task.repo_id != args.repo_id:
             raise RepoctlError("The selected Task belongs to a different scope", code="task_scope_mismatch", path=task.rel_path)
     else:
@@ -266,7 +387,6 @@ def cmd_task_resume(args: argparse.Namespace) -> int:
             return _emit(args, {"task": None, "candidates": candidates},
                          read_errors, text=text, exit_code=2 if read_errors else None)
         task = load_task(root / candidates[0]["path"], root, require_id=False)
-    warnings: list[Problem] = []
     try:
         handoff = task_handoff_body(task)
     except RepoctlError as error:
@@ -716,6 +836,8 @@ def build_parser() -> argparse.ArgumentParser:
     selection.add_argument("--all", action="store_true", help="include completed and canceled Tasks")
     selection.add_argument("--status", help="select one status, regardless of document location")
     listing.add_argument("--repo-id", help="filter by repository ID")
+    search = command(task, "search", "task.search", cmd_task_search, "Search active and indexed archived Tasks.")
+    search.add_argument("query", help="search text")
     show = command(task, "show", "task.show", cmd_task_show, "Read one Task.")
     show.add_argument("task_id", help="Task ID or document path")
     show.add_argument("--summary", action="store_true", help="omit body and frontmatter")
@@ -740,6 +862,11 @@ def build_parser() -> argparse.ArgumentParser:
             text_input(child, "reason")
         if name == "finish":
             text_input(child, "summary")
+    archive_task = command(task, "archive", "task.archive", cmd_task_archive, "Index a closed Task and delete its body.")
+    archive_task.add_argument("task_id", help="Task ID or document path")
+    archive_group = group("archive", "Inspect and maintain the archived Task index.")
+    archive_build = command(archive_group, "build", "archive.build", cmd_archive, "Build docs/archive/index.jsonl from archived Task bodies.")
+    archive_build.add_argument("--delete", action="store_true", help="delete archived Task bodies after writing the index")
     backlog = group("backlog", "Edit optional Board backlog entries.")
     command(backlog, "list", "backlog.list", cmd_backlog, "List backlog entries.")
     add = command(backlog, "add", "backlog.add", cmd_backlog, "Add a backlog entry.")
