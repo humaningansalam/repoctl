@@ -38,11 +38,10 @@ def workspace_git_warnings(root: Path) -> list[Problem]:
                 (result.stderr or "git command failed").strip(),
             )]
     current = branch.stdout.strip()
-    if current != "main":
-        detail = f"detached HEAD" if not current else f"current branch {current}"
+    if current and current != "main":
         warnings.append(Problem(
             "warning", "workspace_branch_not_main",
-            f"Workspace root git must use main only ({detail}); switch to main.",
+            f"Workspace root git must use main only (current branch {current}); switch to main.",
         ))
     extras = [name for name in branches.stdout.splitlines() if name and name != "main"]
     if extras:
