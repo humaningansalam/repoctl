@@ -129,22 +129,20 @@ def test_missing_source_is_reported_without_automatic_relocation(
     assert resolution["path"] == "repos/source.py"
 
 
-def test_replacement_excludes_superseded_record_from_default_query(
+def test_replacement_removes_replaced_record_and_keeps_only_current_tree(
     tmp_path: Path,
 ) -> None:
     (tmp_path / "repos").mkdir()
     (tmp_path / "repos/source.py").write_text("value = 42\n")
     first = add(tmp_path, "original cache decision")
+    first_path = tmp_path / "docs/knowledge/records" / f"{first['id']}.json"
+    assert first_path.exists()
     second = add(tmp_path, "replacement cache decision", replaces=[first["id"]])
+    assert not first_path.exists()
     data, _, _ = query_knowledge_records(tmp_path, repo_id="main", query="cache")
     assert [item["record"]["id"] for item in data["results"]] == [second["id"]]
-    history, _, _ = query_knowledge_records(
-        tmp_path, repo_id="main", query="cache", include_superseded=True
-    )
-    assert {item["record"]["status"] for item in history["results"]} == {
-        "active",
-        "superseded",
-    }
+    assert not (tmp_path / "docs/knowledge/events").exists()
+    assert [p.name for p in (tmp_path / "docs/knowledge/records").glob("*.json")] == [f"{second['id']}.json"]
 
 
 def test_check_limits_source_drift_to_current_knowledge_by_default(tmp_path: Path) -> None:
@@ -155,8 +153,7 @@ def test_check_limits_source_drift_to_current_knowledge_by_default(tmp_path: Pat
     new = add(tmp_path, "The current retention window.", replaces=[old["id"]])
     active, problems = check_knowledge_records(tmp_path, repo_id="main")
     assert not problems and [r["id"] for r in active["records"]] == [new["id"]]
-    history, problems = check_knowledge_records(tmp_path, repo_id="main", include_superseded=True)
-    assert history["record_count"] == 2 and [p.code for p in problems] == ["knowledge_source_changed"]
+    assert [p.name for p in (tmp_path / "docs/knowledge/records").glob("*.json")] == [f"{new['id']}.json"]
 
 
 def test_unrelated_malformed_record_does_not_hide_or_block_selected_records(
@@ -470,7 +467,8 @@ def test_repeated_writes_and_competing_replacements(tmp_path: Path) -> None:
     assert not problems and current == retried
     rejected, problems, _ = replace("Retry forever.")
     assert not rejected and [p.code for p in problems] == ["knowledge_already_replaced"]
-    assert knowledge_status(tmp_path, repo_id="")["record_statuses"] == {"active": 1, "superseded": 1}
+    assert knowledge_status(tmp_path, repo_id="")["record_statuses"] == {"active": 1, "superseded": 0}
+    assert [p.name for p in (tmp_path / "docs/knowledge/records").glob("*.json")] == [f"{current['record']['id']}.json"]
 
 
 def test_task_free_markdown_notes_are_live_scoped_sources(tmp_path: Path) -> None:

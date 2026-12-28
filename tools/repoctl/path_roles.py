@@ -48,6 +48,8 @@ def _is_evidence_copy(path: PurePosixPath, *, directory: bool) -> bool:
         return True
     if any(_EVIDENCE_OUTPUT_WORDS.intersection(part.split("-")) for part in directories):
         return True
+    if any(part.startswith("T-") for part in directories):
+        return True
     for index, part in enumerate(directories):
         if part in {"before", "after", "source", "sources"} and {"docs", "lib", "src"}.intersection(directories[index + 1:]):
             return True

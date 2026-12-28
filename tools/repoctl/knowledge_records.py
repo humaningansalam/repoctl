@@ -291,11 +291,12 @@ def add_knowledge_record(
                 result["dry_run"] = True
             return result, [], []
     known = {saved["id"] for saved in existing}
+    replaced_targets = {value for saved in existing for value in saved.get("replaces", [])}
     for target in replacement_ids:
-        if target not in known:
-            problems.append(Problem("error", "knowledge_replaces_missing", "replacement target is not in this scope", target))
-        elif target in superseded:
+        if target in superseded or (target not in known and target in replaced_targets):
             problems.append(Problem("error", "knowledge_already_replaced", "replace the current record instead", target))
+        elif target not in known:
+            problems.append(Problem("error", "knowledge_replaces_missing", "replacement target is not in this scope", target))
     if problems:
         return {}, problems, []
     now = datetime.now(UTC)
@@ -307,8 +308,11 @@ def add_knowledge_record(
         for saved in existing:
             if saved["id"] not in replacement_ids:
                 continue
-            updated = {**saved, "superseded_by": record_id, "superseded_at": record["recorded_at"]}
-            _write_record(root, updated)
+            old_path = root / saved["_path"]
+            try:
+                old_path.unlink()
+            except FileNotFoundError:
+                pass
     result = {"record": record, "record_path": path.relative_to(root).as_posix()}
     if dry_run:
         result["dry_run"] = True
@@ -556,17 +560,16 @@ def deprecate_knowledge_record(
     record, problems = resolve_knowledge_record(root, record_id=record_id, repo_id=repo_id)
     if record is None:
         return {}, problems
-    updated = {**record, "status": "deprecated",
-               "deprecated_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")}
+    public = _public_record(root, record, status="removed", observe_sources=True)
+    path = root / record["_path"]
+    try:
+        path.unlink()
+    except OSError as error:
+        return {}, [*problems, Problem("error", "knowledge_record_not_removable", str(error), record["_path"])]
+    result: dict[str, Any] = {"record": public, "status": "removed", "removed": record_id}
     if reason.strip():
-        updated["deprecated_reason"] = reason.strip()
-    if not _write_record(root, updated):
-        return {}, [*problems, Problem("error", "knowledge_record_not_writable",
-                                      "Only JSON Knowledge records can be deprecated in place", record["_path"])]
-    refreshed, _ = resolve_knowledge_record(root, record_id=record_id, repo_id=repo_id)
-    assert refreshed is not None
-    public = _public_record(root, refreshed, status="deprecated", observe_sources=True)
-    return {"record": public, "status": "deprecated"}, problems
+        result["reason"] = reason.strip()
+    return result, problems
 
 
 def query_knowledge_records(

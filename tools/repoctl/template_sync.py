@@ -9,7 +9,7 @@ from typing import Any
 
 from .authority import authority_files
 from .io import Problem, RepoctlError, publish_text, source_lines
-from .repositories import load_workspace_settings
+from .repositories import load_workspace_settings, repo_layout
 
 CONTRACT_PATH = "docs/template-contract.json"
 CONTRACT_SCHEMA = "agent-handoff-template.contract"
@@ -183,9 +183,15 @@ def sync_template(
         raise RepoctlError("Template directory does not exist", code="template_source_missing", path=str(source))
     contract = _template_contract(template_root)
     owned_paths = list(dict.fromkeys(contract["owned_paths"]))
+    layout = repo_layout(root)
+    direct_repos = layout.placement == "direct" and any(
+        target.display_path == "repos" for target in layout.targets
+    )
     original: dict[str, str] = {}
     files: dict[str, str] = {}
     for relative in owned_paths:
+        if relative == "repos/README.md" and direct_repos:
+            continue
         source_path = template_root / relative
         if not source_path.is_file():
             raise RepoctlError("Template-owned file is missing", code="template_file_missing", path=relative)

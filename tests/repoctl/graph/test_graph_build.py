@@ -835,6 +835,47 @@ def test_graph_detects_dart_sdk_replacement_behind_the_same_launcher(tmp_path: P
     assert analyzed == [{"app.dart"}]
 
 
+def test_graph_materialization_keeps_one_current_state_set_and_prunes_legacy_evidence(
+    tmp_path: Path, capsys
+) -> None:
+    write_workspace(tmp_path)
+    repo = tmp_path / "repos"
+    init_repo(repo)
+    (repo / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    target = require_repo_target(tmp_path, repo_id="main")
+    state_dir = tmp_path / ".repoctl-state/graph/main"
+    state_dir.mkdir(parents=True)
+    (state_dir / "evidence.sqlite3").write_bytes(b"legacy evidence index")
+    first, problems, _meta = materialize_graph(tmp_path, target=target)
+    assert first is not None
+    assert not [problem for problem in problems if problem.severity == "error"]
+    assert {path.name for path in state_dir.iterdir()} == {
+        "manifest.json", "snapshot.json", "source-index.sqlite3", "providers",
+    }
+    assert {path.name for path in (state_dir / "providers").iterdir()} == {
+        "python_ast.json", "typescript_compiler.json", "dart_analyzer.json",
+        "csharp_roslyn.json", "tree_sitter_structural.json",
+    }
+    size = sum(path.stat().st_size for path in state_dir.rglob("*") if path.is_file())
+    write_settings(tmp_path, {"state_files": {
+        "max_graph_bytes": size,
+        "max_temp_bytes": 100,
+        "max_temp_files": 5,
+        "temp_paths": ["graph-tools", "evidence"],
+    }})
+    code, payload = run_json(tmp_path, capsys, "check")
+    assert code == 0
+    assert [item for item in payload["warnings"] if item["code"].startswith("state_")] == []
+    second, problems, meta = materialize_graph(tmp_path, target=target)
+    assert second is not None
+    assert meta["materialization"]["status"] == "reused"
+    assert not [problem for problem in problems if problem.severity == "error"]
+    assert sum(path.stat().st_size for path in state_dir.rglob("*") if path.is_file()) == size
+    assert {path.name for path in state_dir.iterdir()} == {
+        "manifest.json", "snapshot.json", "source-index.sqlite3", "providers",
+    }
+
+
 def test_graph_refreshes_tracked_files_when_git_diff_is_empty(tmp_path: Path, capsys) -> None:
     write_workspace(tmp_path)
     repo = tmp_path / "repos"

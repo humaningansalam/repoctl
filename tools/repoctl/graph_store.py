@@ -57,6 +57,7 @@ from .repositories import RepoTarget
 GRAPH_STATE_SCHEMA = "repoctl.graph.materialization"
 GRAPH_STATE_SCHEMA_VERSION = 5
 GRAPH_STATE_ROOT = Path(".repoctl-state/graph")
+LEGACY_GRAPH_STATE_FILES = ("evidence.sqlite3",)
 PROVIDER_RESULT_SCHEMA_VERSION = 4
 PROVIDER_CONFIG_PATTERNS = {
     "python_ast": ("pyproject.toml",),
@@ -1529,6 +1530,14 @@ def _provider_retry_paths(result: SemanticProviderResult | None, paths: set[str]
     return (paths - analyzed) | (failed & paths)
 
 
+def _prune_legacy_state_files(state_dir: Path) -> None:
+    for name in LEGACY_GRAPH_STATE_FILES:
+        try:
+            (state_dir / name).unlink()
+        except FileNotFoundError:
+            pass
+
+
 def materialize_graph(
     root: Path,
     *,
@@ -1538,6 +1547,7 @@ def materialize_graph(
     component_manifest_registry: ComponentManifestRegistry = DEFAULT_COMPONENT_MANIFEST_REGISTRY,
 ) -> tuple[GraphSnapshot | None, list[Problem], dict[str, Any]]:
     state_dir = _state_dir(root, target, state_root=state_root)
+    _prune_legacy_state_files(state_dir)
     previous_manifest: dict[str, Any] = {}
     previous_snapshot: GraphSnapshot | None = None
     previous_provider_results: dict[str, SemanticProviderResult] = {}

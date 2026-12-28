@@ -364,6 +364,9 @@ def materialize_source_index(
                 )
                 updated.append(document.path)
         count = connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        if removed:
+            # SQLite keeps deleted pages in the file freelist; reclaim them when source paths disappear.
+            connection.execute("VACUUM")
         result.update(
             status="rebuilt" if reset else "updated",
             files_indexed=count, updated_paths=sorted(updated),
