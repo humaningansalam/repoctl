@@ -126,6 +126,26 @@ def test_indexed_search_and_live_scan_have_identical_results(tmp_path: Path, que
     assert reused["updated_paths"] == []
 
 
+def test_source_index_vacuums_deleted_document_pages(tmp_path: Path) -> None:
+    target = _repository(tmp_path)
+    _write(tmp_path, "repos/big.py", "def needle():\n" + "    value = 'kept'\n" * 4000)
+    _write(tmp_path, "repos/small.py", "def keep():\n    return 1\n")
+    metadata, problems = materialize_source_index(tmp_path, target=target)
+    assert problems == []
+    assert metadata["files_indexed"] == 2
+    database = source_index_path(tmp_path, target)
+    before = database.stat().st_size
+    (target.root_path / "big.py").unlink()
+    metadata, problems = materialize_source_index(tmp_path, target=target)
+    assert problems == []
+    assert metadata["deleted_paths"] == ["repos/big.py"]
+    after = database.stat().st_size
+    assert after < before
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 1
+        assert connection.execute("PRAGMA freelist_count").fetchone()[0] == 0
+
+
 def test_indexed_identifier_limit_only_reads_returned_bodies(tmp_path: Path, monkeypatch) -> None:
     from tools.repoctl import source_search
 

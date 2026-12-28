@@ -50,6 +50,51 @@ def test_check_warns_on_non_document_and_large_docs_files(tmp_path: Path, capsys
     assert [item for item in payload["warnings"] if item["code"] == "docs_non_document"] == []
 
 
+def test_check_warns_on_accumulated_state_patterns_and_respects_settings(tmp_path: Path, capsys) -> None:
+    write_workspace(tmp_path)
+    (tmp_path / "docs/repoctl.json").write_text(
+        json.dumps({
+            "state_files": {
+                "max_graph_bytes": 10,
+                "max_temp_bytes": 10,
+                "max_temp_files": 1,
+                "temp_paths": ["evidence", "T-*", "graph-tools"],
+            }
+        }),
+        encoding="utf-8",
+    )
+    graph = tmp_path / ".repoctl-state/graph/main"
+    graph.mkdir(parents=True)
+    (graph / "source-index.sqlite3").write_bytes(b"x" * 20)
+    evidence = tmp_path / ".repoctl-state/evidence/run"
+    evidence.mkdir(parents=True)
+    (evidence / "log.txt").write_text("x" * 20, encoding="utf-8")
+    temp = tmp_path / ".repoctl-state/T-20261228Z"
+    temp.mkdir(parents=True)
+    (temp / "result.txt").write_text("x", encoding="utf-8")
+    code, payload = run_json(tmp_path, capsys, "check")
+    assert code == 0
+    state_warnings = [item for item in payload["warnings"] if item["code"].startswith("state_")]
+    assert {item["code"] for item in state_warnings} == {"state_graph_oversized", "state_temp_accumulated"}
+    assert any(item["path"] == ".repoctl-state/graph" for item in state_warnings)
+    assert any("2 files / 21 bytes" in item["message"] for item in state_warnings)
+
+    (tmp_path / "docs/repoctl.json").write_text(
+        json.dumps({
+            "state_files": {
+                "max_graph_bytes": 100,
+                "max_temp_bytes": 100,
+                "max_temp_files": 5,
+                "temp_paths": ["evidence", "T-*", "graph-tools"],
+            }
+        }),
+        encoding="utf-8",
+    )
+    code, payload = run_json(tmp_path, capsys, "check")
+    assert code == 0
+    assert [item for item in payload["warnings"] if item["code"].startswith("state_")] == []
+
+
 def test_cli_create_start_and_finish_in_minimal_workspace(tmp_path: Path, capsys) -> None:
     write_workspace(tmp_path)
     authored = "\r\n## 조사\r\n\r\n작성한 내용을 보존한다.\r\n".encode("utf-8")

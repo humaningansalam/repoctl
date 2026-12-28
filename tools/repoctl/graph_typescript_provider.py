@@ -97,6 +97,24 @@ def _find_compiler(repo: Path, paths: set[str]) -> tuple[Path | None, str]:
     return None, ""
 
 
+def _prune_old_compiler_versions(root: Path) -> None:
+    cache_root = root / ".repoctl-state/graph-tools/typescript"
+    try:
+        entries = list(cache_root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name == BUNDLED_TYPESCRIPT_VERSION:
+            continue
+        try:
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+        except OSError:
+            pass
+
+
 def _bundled_compiler(root: Path) -> tuple[Path | None, str]:
     archive = Path(__file__).with_name("providers") / f"typescript-{BUNDLED_TYPESCRIPT_VERSION}.js.gz"
     try:
@@ -109,6 +127,7 @@ def _bundled_compiler(root: Path) -> tuple[Path | None, str]:
     marker = cache / "archive.sha256"
     try:
         if compiler.is_file() and marker.read_text(encoding="utf-8").strip() == digest:
+            _prune_old_compiler_versions(root)
             return compiler, "repoctl_bundled"
     except OSError:
         pass
@@ -119,6 +138,7 @@ def _bundled_compiler(root: Path) -> tuple[Path | None, str]:
         temporary.write_bytes(content)
         os.replace(temporary, compiler)
         atomic_write(marker, digest + "\n")
+        _prune_old_compiler_versions(root)
     except (OSError, gzip.BadGzipFile):
         return None, ""
     return compiler, "repoctl_bundled"
