@@ -24,6 +24,32 @@ def snapshot(root: Path) -> dict[str, bytes]:
             and not path.is_relative_to(root / ".repoctl-state/locks")}
 
 
+def test_check_warns_on_non_document_and_large_docs_files(tmp_path: Path, capsys) -> None:
+    write_workspace(tmp_path)
+    add_task(tmp_path, "task.md", task_text("one"))
+    (tmp_path / "docs/repoctl.json").write_text(
+        json.dumps({"docs_files": {"allowed_extensions": [".md", ".json", ".jsonl"], "max_bytes": 300}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "docs/screenshot.png").write_bytes(b"not a document")
+    (tmp_path / "docs/large.md").write_text("x" * 301, encoding="utf-8")
+    code, payload = run_json(tmp_path, capsys, "check")
+    assert code == 0
+    warnings = [item for item in payload["warnings"] if item["code"] == "docs_non_document"]
+    assert {item["path"] for item in warnings} == {"docs/screenshot.png", "docs/large.md"}
+    assert any("extension .png" in item["message"] for item in warnings)
+    assert any("size 301 > 300" in item["message"] for item in warnings)
+
+    (tmp_path / "docs/repoctl.json").write_text(
+        json.dumps({"docs_files": {"allowed_extensions": [".md", ".json", ".png"], "max_bytes": 100}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "docs/large.md").write_text("x" * 20, encoding="utf-8")
+    code, payload = run_json(tmp_path, capsys, "check")
+    assert code == 0
+    assert [item for item in payload["warnings"] if item["code"] == "docs_non_document"] == []
+
+
 def test_cli_create_start_and_finish_in_minimal_workspace(tmp_path: Path, capsys) -> None:
     write_workspace(tmp_path)
     authored = "\r\n## 조사\r\n\r\n작성한 내용을 보존한다.\r\n".encode("utf-8")

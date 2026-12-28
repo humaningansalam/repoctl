@@ -127,17 +127,18 @@ def test_knowledge_lifecycle_stale_verify_replace_deprecate(tmp_path: Path, caps
     replaced = run_json(tmp_path, capsys, "knowledge", "replace", record_id, "--repo-id", "main",
                         "--claim", "Retry returns updated.", "--source", "repos/main/src/main.py")
     assert replaced[0] == 0 and replaced[1]["data"]["replaced"] == record_id
-    old = json.loads((tmp_path / saved[1]["data"]["record_path"]).read_text())
-    assert old["superseded_by"] == replaced[1]["data"]["record"]["id"]
+    assert not (tmp_path / saved[1]["data"]["record_path"]).exists()
     assert run_json(tmp_path, capsys, "knowledge", "query", "Retry returns updated", "--repo-id", "main")[1]["data"]["matched_count"] == 1
+    assert run_json(tmp_path, capsys, "knowledge", "query", "ok", "--repo-id", "main")[1]["data"]["matched_count"] == 0
 
     deprecated = run_json(tmp_path, capsys, "knowledge", "deprecate", replaced[1]["data"]["record"]["id"],
                           "--repo-id", "main", "--reason", "Superseded by a later design")
-    assert deprecated[0] == 0 and deprecated[1]["data"]["status"] == "deprecated"
+    assert deprecated[0] == 0 and deprecated[1]["data"]["status"] == "removed"
+    assert not (tmp_path / replaced[1]["data"]["record_path"]).exists()
     status = run_json(tmp_path, capsys, "knowledge", "status", "--repo-id", "main")[1]["data"]
-    assert status["record_statuses"]["deprecated"] == 1
+    assert status["record_statuses"] == {"active": 0, "superseded": 0}
     assert run_json(tmp_path, capsys, "knowledge", "query", "Retry", "--repo-id", "main")[1]["data"]["matched_count"] == 0
-    assert run_json(tmp_path, capsys, "knowledge", "query", "Retry", "--repo-id", "main", "--include-superseded")[1]["data"]["matched_count"] == 2
+    assert not (tmp_path / "docs/knowledge/events").exists()
 
 
 def test_task_finish_promotion_dry_run_does_not_write(tmp_path: Path, capsys) -> None:

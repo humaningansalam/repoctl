@@ -100,6 +100,7 @@ def cmd_debug_summary(args: argparse.Namespace) -> int:
 def cmd_check(args: argparse.Namespace) -> int:
     from .archive_index import read_archive_index
     from .context import authority_warnings
+    from .docs_files import docs_file_warnings
     from .repositories import repo_check_problems, repo_layout
     from .tasks import load_tasks, task_size_warnings, validate_tasks
     from .workspace_git import workspace_git_warnings
@@ -116,6 +117,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         *authority_warnings(root),
         *archive.problems,
         *workspace_git_warnings(root),
+        *docs_file_warnings(root),
     ]
     for task in tasks:
         warnings.extend(task_size_warnings(task))
