@@ -393,6 +393,16 @@ def test_cold_search_keeps_utf8_split_at_binary_probe_boundary_and_skips_binary_
     assert document.text == text and skipped is None and problem is None
 
 
+def test_source_index_excludes_task_evidence_directories(tmp_path: Path) -> None:
+    target = _repository(tmp_path)
+    _write(tmp_path, "repos/src/app.py", "def ExampleClient():\n    return True\n")
+    _write(tmp_path, "repos/docs/evidence/T-20261228Z/result.json", '{"ExampleClient": true}\n')
+    metadata, problems = materialize_source_index(tmp_path, target=target)
+    assert problems == []
+    assert metadata["files_indexed"] == 1
+    assert metadata["excluded_path_roles"] == {"evidence_copy": 1}
+
+
 def test_search_prefers_current_declaration_while_retaining_authored_evidence(tmp_path: Path) -> None:
     target = _repository(tmp_path)
     active = "repos/app/lib/client.dart"
