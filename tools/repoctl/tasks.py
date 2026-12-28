@@ -434,7 +434,7 @@ def task_size_warnings(task: Task) -> list[Problem]:
     if task_bytes > TASK_WARN_BYTES:
         warnings.append(Problem(
             "warning", "task_large",
-            f"Task document is {task_bytes} bytes; move long evidence to docs/evidence/ and link it",
+            f"Task document is {task_bytes} bytes; keep the Task concise and put temporary output in /tmp or an ignored run folder",
             task.rel_path,
         ))
     try:
@@ -446,7 +446,7 @@ def task_size_warnings(task: Task) -> list[Problem]:
         if handoff_bytes > HANDOFF_WARN_BYTES:
             warnings.append(Problem(
                 "warning", "handoff_large",
-                f"Handoff is {handoff_bytes} bytes; keep it concise and link evidence",
+                f"Handoff is {handoff_bytes} bytes; keep it concise and record the verified conclusion in one line",
                 task.rel_path,
             ))
     return warnings
